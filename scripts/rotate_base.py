@@ -164,17 +164,19 @@ def run_base_control(
     else:
         if mock:
             pi = MockPigpio()
+            output_mode = MockPigpio.OUTPUT
         else:
             import pigpio  # type: ignore
 
             pi = pigpio.pi()
             if not pi.connected:
                 raise RuntimeError("Could not connect to pigpiod daemon. Start it with 'sudo pigpiod'.")
+            output_mode = pigpio.OUTPUT
 
         gpio_step = int(stepper_cfg["gpio_step"])
         gpio_dir = int(stepper_cfg["gpio_dir"])
-        pi.set_mode(gpio_step, pi.OUTPUT)
-        pi.set_mode(gpio_dir, pi.OUTPUT)
+        pi.set_mode(gpio_step, output_mode)
+        pi.set_mode(gpio_dir, output_mode)
         pi.write(gpio_step, 0)
         pi.write(gpio_dir, 0)
 
