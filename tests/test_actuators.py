@@ -44,16 +44,27 @@ class TestActuators(unittest.TestCase):
         ctrl = ActuatorController(
             self.config, mock=True, pi_factory=lambda: mock_pi, register_signals=False
         )
-        # Immediately active PWM on startup (never 0)
+        # Immediately active PWM on startup for all servos except shoulder_b (idle)
         for name, cfg in self.config["servos"].items():
-            self.assertGreater(mock_pi.get_servo_pulsewidth(cfg["gpio"]), 0, f"{name} PWM not active")
+            pw = mock_pi.get_servo_pulsewidth(cfg["gpio"])
+            if name == "shoulder_b":
+                self.assertEqual(pw, 0, "shoulder_b PWM must be 0 when idle")
+            else:
+                self.assertGreater(pw, 0, f"{name} PWM not active")
 
-        # Move to LOOKOUT
+        # Move to LOOKOUT: both shoulder_a and shoulder_b must be active while moving
         ctrl.move_to_pose("LOOKOUT", from_host=True)
+        ctrl.step_tick(0.02)
+        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_a"]["gpio"]), 0)
+        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
+
         for _ in range(150):
             ctrl.step_tick(0.02)
 
         self.assertFalse(ctrl.is_at_pose("PARK"))
+        # Once idle at LOOKOUT, only shoulder_a holds position; shoulder_b is released
+        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_a"]["gpio"]), 0)
+        self.assertEqual(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
 
         # Safe shutdown must park first, THEN set pulsewidths to 0
         ctrl.safe_park_and_shutdown(timeout_s=5.0)
@@ -74,9 +85,11 @@ class TestActuators(unittest.TestCase):
         triggered = ctrl.check_watchdog()
         self.assertTrue(triggered)
         self.assertTrue(ctrl.get_state()["watchdog_triggered"])
-        # Load-bearing servos must STILL have active PWM (> 0)
+        # Load-bearing servos must STILL have active PWM (> 0), except shoulder_b when frozen/idle
         for name, cfg in self.config["servos"].items():
-            if cfg.get("load_bearing"):
+            if name == "shoulder_b":
+                self.assertEqual(mock_pi.get_servo_pulsewidth(cfg["gpio"]), 0)
+            elif cfg.get("load_bearing"):
                 self.assertGreater(mock_pi.get_servo_pulsewidth(cfg["gpio"]), 0)
         ctrl.safe_park_and_shutdown(timeout_s=5.0)
 

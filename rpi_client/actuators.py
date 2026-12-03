@@ -165,11 +165,12 @@ class ActuatorController:
         }
         self._target_angles: Dict[str, float] = dict(self._current_angles)
         self._pwm_active: bool = True
+        self._shoulder_b_active: bool = False
         self._shutting_down: bool = False
         self._watchdog_triggered: bool = False
         self._last_heartbeat: float = time.monotonic()
 
-        self._apply_all_servos()
+        self._apply_all_servos(shoulder_b_active=False)
 
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._control_loop, daemon=True, name="ActuatorLoop")
@@ -256,6 +257,7 @@ class ActuatorController:
                     self._target_steps = self._current_steps
                     self._step_velocity = 0.0
                     self._watchdog_triggered = True
+                    self._release_shoulder_b()
                 return True
             return False
 
@@ -268,6 +270,7 @@ class ActuatorController:
 
             max_delta = self.max_servo_speed * dt
             changed = False
+            shoulder_moved = False
             for axis in self.SERVO_AXES:
                 cur = self._current_angles[axis]
                 tgt = self._target_angles[axis]
@@ -276,9 +279,13 @@ class ActuatorController:
                     step = max(-max_delta, min(max_delta, diff))
                     self._current_angles[axis] = cur + step
                     changed = True
+                    if axis == "shoulder":
+                        shoulder_moved = True
 
             if changed:
-                self._apply_all_servos()
+                self._apply_all_servos(shoulder_b_active=shoulder_moved)
+            elif self._shoulder_b_active:
+                self._release_shoulder_b()
 
             self._advance_stepper(dt)
 
@@ -313,13 +320,26 @@ class ActuatorController:
             return self.servos_cfg["shoulder_a"]
         return self.servos_cfg[axis]
 
-    def _apply_all_servos(self) -> None:
-        """Write microsecond pulsewidths to all 6 servos (Shoulder A/B synchronized)."""
+    def _release_shoulder_b(self) -> None:
+        """Disable PWM on shoulder_b when shoulder is idle so only shoulder_a holds position."""
+        if self._shoulder_b_active:
+            self.pi.set_servo_pulsewidth(int(self.servos_cfg["shoulder_b"]["gpio"]), 0)
+            self._shoulder_b_active = False
+
+    def _apply_all_servos(self, shoulder_b_active: bool = False) -> None:
+        """Write microsecond pulsewidths to servos (shoulder_b only active while shoulder moves)."""
         shoulder_deg = self._current_angles["shoulder"]
         us_a = angle_to_pulsewidth(shoulder_deg, self.servos_cfg["shoulder_a"])
-        us_b = angle_to_pulsewidth(shoulder_deg, self.servos_cfg["shoulder_b"])
         self.pi.set_servo_pulsewidth(int(self.servos_cfg["shoulder_a"]["gpio"]), us_a)
-        self.pi.set_servo_pulsewidth(int(self.servos_cfg["shoulder_b"]["gpio"]), us_b)
+
+        gpio_b = int(self.servos_cfg["shoulder_b"]["gpio"])
+        if shoulder_b_active:
+            us_b = angle_to_pulsewidth(shoulder_deg, self.servos_cfg["shoulder_b"])
+            self.pi.set_servo_pulsewidth(gpio_b, us_b)
+            self._shoulder_b_active = True
+        else:
+            self.pi.set_servo_pulsewidth(gpio_b, 0)
+            self._shoulder_b_active = False
 
         for axis in ("elbow", "wrist_pitch", "wrist_roll", "gripper"):
             cfg = self.servos_cfg[axis]
@@ -333,6 +353,7 @@ class ActuatorController:
             return
         for cfg in self.servos_cfg.values():
             self.pi.set_servo_pulsewidth(int(cfg["gpio"]), 0)
+        self._shoulder_b_active = False
         self._pwm_active = False
         logger.info("Manipulator parked safely; PWM disabled.")
 
