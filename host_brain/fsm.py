@@ -92,11 +92,21 @@ class ManipulatorFSM:
 
         if self.state == ArmState.LASER_GRASP:
             if self._grasp_step == 0:
-                if distance_mm > self.grasp_dist_mm:
-                    self._current_joints["shoulder"] = max(25.0, self._current_joints.get("shoulder", 70.0) - 2.0)
-                else:
+                if distance_mm <= self.grasp_dist_mm:
                     self._grasp_step = 1
                     self._state_entered_at = time.monotonic()
+                elif (time.monotonic() - self._state_entered_at) > 3.0:
+                    logger.warning(
+                        "LASER_GRASP timed out (distance=%.1f mm > %.1f mm); returning to LOOKOUT.",
+                        distance_mm,
+                        self.grasp_dist_mm,
+                    )
+                    self.target_table_xyz = None
+                    self.deliver_palm_xyz = None
+                    self.transition(ArmState.LOOKOUT)
+                    return {"cmd": "move_pose", "pose": "LOOKOUT"}
+                else:
+                    self._current_joints["shoulder"] = max(25.0, self._current_joints.get("shoulder", 70.0) - 2.0)
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}
             elif self._grasp_step == 1:
                 self._current_joints["gripper"] = 12.0  # Close gripper

@@ -83,7 +83,13 @@ def run_server(config_path: str, mock: bool = False) -> None:
                 actuators.move_to_pose(raw["pose"], from_host=True)
             elif cmd == "get_telemetry":
                 actuators.feed_watchdog()
-                resp["state"] = actuators.get_state()
+                state = actuators.get_state()
+                if mock:
+                    shoulder_deg = float(state["angles"].get("shoulder", 75.0))
+                    # Simulate object approaching laser sensor as shoulder lowers toward table
+                    sim_mm = max(40.0, min(200.0, 40.0 + (shoulder_deg - 25.0) * 3.0))
+                    rangefinder.set_mock_distance_mm(sim_mm)
+                resp["state"] = state
                 resp["distance_mm"] = round(rangefinder.read_mm(), 2)
             elif cmd == "shutdown":
                 logger.info("Shutdown command received; parking safely...")

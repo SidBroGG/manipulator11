@@ -6,7 +6,7 @@
     "L3_m": 0.115
   },
   "network": {
-    "rpi_host": "127.0.0.1",
+    "rpi_host": "192.168.50.64",
     "cmd_port": 5555,
     "video_port": 5556,
     "video_width": 640,
@@ -108,8 +108,15 @@
   "sensors": {
     "vl53l0x_timing_budget_us": 20000,
     "vl53l0x_median_window": 5,
-    "laser_offset_px": [0, 12],
-    "laser_offset_m": [0.0, 0.0, -0.015],
+    "laser_offset_px": [
+      0,
+      12
+    ],
+    "laser_offset_m": [
+      0.0,
+      0.0,
+      -0.015
+    ],
     "grasp_distance_mm": 65.0
   },
   "vision": {

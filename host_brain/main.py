@@ -26,6 +26,46 @@ def load_config(path: str | Path) -> Dict[str, Any]:
         return json.load(f)
 
 
+class _ReqClient:
+    """Resilient ZMQ REQ client that resets the socket on timeout or ZMQ state errors."""
+
+    def __init__(self, ctx: zmq.Context, host: str, cmd_port: int, timeout_ms: int = 1500) -> None:
+        self._ctx = ctx
+        self._host = host
+        self._cmd_port = cmd_port
+        self._timeout_ms = timeout_ms
+        self._sock = self._connect()
+
+    def _connect(self) -> zmq.Socket:
+        sock = self._ctx.socket(zmq.REQ)
+        sock.RCVTIMEO = self._timeout_ms
+        sock.SNDTIMEO = self._timeout_ms
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.connect(f"tcp://{self._host}:{self._cmd_port}")
+        return sock
+
+    def _reset(self) -> None:
+        self._sock.close(linger=0)
+        self._sock = self._connect()
+
+    def request(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Send a JSON command and return the JSON reply, or None on timeout/error."""
+        try:
+            self._sock.send_json(payload)
+            return self._sock.recv_json()
+        except zmq.Again:
+            logger.warning("RPi command %s timed out; resetting REQ socket.", payload.get("cmd"))
+            self._reset()
+            return None
+        except zmq.ZMQError as exc:
+            logger.warning("ZMQ error on command %s (%s); resetting REQ socket.", payload.get("cmd"), exc)
+            self._reset()
+            return None
+
+    def close(self) -> None:
+        self._sock.close(linger=0)
+
+
 def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None:
     config = load_config(config_path)
     net = config["network"]
@@ -34,10 +74,7 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
     video_port = int(net["video_port"])
 
     ctx = zmq.Context()
-    req = ctx.socket(zmq.REQ)
-    req.RCVTIMEO = 1000
-    req.SNDTIMEO = 1000
-    req.connect(f"tcp://{host}:{cmd_port}")
+    req_client = _ReqClient(ctx, host, cmd_port)
 
     sub = ctx.socket(zmq.SUB)
     sub.setsockopt(zmq.CONFLATE, 1)
@@ -64,8 +101,10 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                 pass
 
             # Fetch telemetry (also feeds RPi watchdog)
-            req.send_json({"cmd": "get_telemetry"})
-            telemetry = req.recv_json()
+            telemetry = req_client.request({"cmd": "get_telemetry"})
+            if telemetry is None:
+                time.sleep(0.1)
+                continue
 
             gesture = None
             detection = None
@@ -82,8 +121,9 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                 mock_triggered = True
 
             cmd = fsm.step(telemetry, gesture, detection)
-            req.send_json(cmd)
-            _ = req.recv_json()
+            if req_client.request(cmd) is None:
+                time.sleep(0.1)
+                continue
 
             if not no_gui and frame is not None:
                 cv2.putText(frame, f"STATE: {fsm.state.name}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
@@ -99,14 +139,13 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
         logger.info("Interrupted by user; requesting safe PARK shutdown.")
     finally:
         try:
-            req.send_json({"cmd": "shutdown"})
-            _ = req.recv_json()
+            req_client.request({"cmd": "shutdown"})
         except Exception:
             pass
         vision.close()
         if not no_gui:
             cv2.destroyAllWindows()
-        req.close(linger=0)
+        req_client.close()
         sub.close(linger=0)
         ctx.term()
 
