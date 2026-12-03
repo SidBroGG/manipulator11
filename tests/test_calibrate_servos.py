@@ -64,6 +64,51 @@ class TestCalibrateServos(unittest.TestCase):
         mid_delta = writes[mid_idx] - writes[mid_idx - 1]
         self.assertGreater(mid_delta, first_delta)
 
+    def test_smooth_move_servos_realtime_deadline_pacing(self) -> None:
+        pi = RecordingMockPigpio()
+        servos = self.config["servos"]
+        gpio = int(servos["elbow"]["gpio"])
+        current_us = {"elbow": 1000}
+
+        now = [100.0]
+        sleeps: list[float] = []
+
+        def fake_monotonic() -> float:
+            return now[0]
+
+        def fake_sleep(dt: float) -> None:
+            sleeps.append(dt)
+            now[0] += dt
+
+        def fake_set_pw(pin: int, pw: int) -> int:
+            # Simulate 2ms pigpiod IPC overhead per call
+            now[0] += 0.002
+            return RecordingMockPigpio.set_servo_pulsewidth(pi, pin, pw)
+
+        with (
+            patch("scripts.calibrate_servos.time.monotonic", side_effect=fake_monotonic),
+            patch("scripts.calibrate_servos.time.sleep", side_effect=fake_sleep),
+            patch.object(pi, "set_servo_pulsewidth", side_effect=fake_set_pw),
+        ):
+            smooth_move_servos(
+                pi,
+                servos,
+                current_us,
+                {"elbow": 1200},
+                control_hz=100.0,
+                speed_us_s=400.0,
+                step_delay=0.01,
+            )
+
+        self.assertEqual(current_us["elbow"], 1200)
+        writes = pi.history[gpio]
+        self.assertGreater(len(writes), 15)
+        self.assertEqual(writes[-1], 1200)
+        self.assertTrue(all(b >= a for a, b in zip(writes, writes[1:])))
+        # Sleep durations must never exceed step_delay and must compensate for 2ms IPC overhead
+        self.assertTrue(all(0.0 < s <= 0.010001 for s in sleeps))
+        self.assertTrue(any(s < 0.009 for s in sleeps))
+
     def test_build_servo_targets_inverse_shoulder_sync(self) -> None:
         servos = self.config["servos"]
         current_us = {"shoulder_a": 1000, "shoulder_b": 2000}

@@ -195,16 +195,32 @@ def smooth_move_servos(
     duration_s = max(1.0 / hz, max_delta / speed)
     n_steps = max(1, int(round(duration_s * hz)))
 
-    for step in range(1, n_steps + 1):
-        alpha = smoothstep_cos(step / n_steps)
+    def _apply_alpha(alpha: float) -> None:
         for name, target in clamped_targets.items():
             start = start_us[name]
             interp = int(round(start + alpha * (target - start)))
             if interp != current_us[name]:
                 pi.set_servo_pulsewidth(int(servos_cfg[name]["gpio"]), interp)
                 current_us[name] = interp
-        if delay > 0.0:
-            time.sleep(delay)
+
+    if delay <= 0.0:
+        for step in range(1, n_steps + 1):
+            _apply_alpha(smoothstep_cos(step / n_steps))
+    else:
+        t_start = time.monotonic()
+        next_tick = t_start
+        while True:
+            t_norm = min(1.0, (time.monotonic() - t_start) / duration_s)
+            _apply_alpha(smoothstep_cos(t_norm))
+            if t_norm >= 1.0:
+                break
+            next_tick += delay
+            sleep_s = next_tick - time.monotonic()
+            if sleep_s > 0.0:
+                time.sleep(sleep_s)
+            else:
+                # Re-sync deadline if a tick overran significantly
+                next_tick = time.monotonic()
 
     # Ensure exact final targets are applied
     for name, target in clamped_targets.items():
@@ -267,8 +283,9 @@ def calibrate(
     servos: Dict[str, Dict[str, Any]] = config["servos"]
     park_pose: Dict[str, Any] = config["poses"]["PARK"]
     safety = config.get("safety", {})
-    control_hz = float(safety.get("control_hz", 50.0))
-    step_delay = 0.0 if mock else (1.0 / max(10.0, control_hz))
+    # Oversample 50 Hz servo PWM (>= 100 Hz) to avoid frame-skipping beat jitter
+    control_hz = max(100.0, float(safety.get("control_hz", 50.0)))
+    step_delay = 0.0 if mock else (1.0 / control_hz)
     speed = max(20.0, float(speed_us_s))
 
     # Immediately enable active PWM hold on all servos at PARK pulsewidths
