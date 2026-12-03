@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from rpi_client.actuators import MockPigpio
+from rpi_client.actuators import MockPigpio, angle_to_pulsewidth, pulsewidth_to_angle
 from scripts.calibrate_servos import (
     DEFAULT_CONFIG,
     _build_servo_targets,
@@ -143,6 +143,39 @@ class TestCalibrateServos(unittest.TestCase):
             self.assertEqual(saved["servos"]["shoulder_a"]["us_min"], park_us["shoulder_a"] + 50)
             # Ensure DEFAULT_CONFIG was not mutated
             self.assertEqual(DEFAULT_CONFIG["servos"]["shoulder_a"]["us_min"], 550)
+
+    def test_set_park_updates_park_pose_and_persists_on_save(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg = Path(tmpdir) / "config.json"
+            tmp_cfg.write_text(json.dumps(self.config), encoding="utf-8")
+
+            # Move shoulder_a to 1500us and set_park, then switch to elbow, move to 1600us, set_park, save, quit
+            commands = iter(["1500", "set_park", "elbow", "1600", "set_park", "save", "quit"])
+            mock_pi = RecordingMockPigpio()
+
+            with (
+                patch("scripts.calibrate_servos.MockPigpio", return_value=mock_pi),
+                patch("builtins.input", side_effect=lambda _prompt="": next(commands)),
+                patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                calibrate(str(tmp_cfg), mock=True, speed_us_s=400.0)
+
+            saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            expected_shoulder = pulsewidth_to_angle(1500, self.config["servos"]["shoulder_a"])
+            expected_elbow = pulsewidth_to_angle(1600, self.config["servos"]["elbow"])
+            self.assertEqual(saved["poses"]["PARK"]["shoulder"], expected_shoulder)
+            self.assertEqual(saved["poses"]["PARK"]["elbow"], expected_elbow)
+
+            # Verify quit parked elbow at the updated PARK pulsewidth before releasing PWM
+            gpio_elbow = int(self.config["servos"]["elbow"]["gpio"])
+            elbow_writes = mock_pi.history[gpio_elbow]
+            self.assertEqual(elbow_writes[-1], 0)
+            self.assertEqual(
+                elbow_writes[-2],
+                angle_to_pulsewidth(expected_elbow, self.config["servos"]["elbow"]),
+            )
 
 
 if __name__ == "__main__":

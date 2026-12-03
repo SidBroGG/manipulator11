@@ -69,6 +69,24 @@ def angle_to_pulsewidth(angle_deg: float, servo_cfg: Dict[str, Any]) -> int:
     return int(round(us_min + norm * (us_max - us_min)))
 
 
+def pulsewidth_to_angle(pulsewidth_us: int, servo_cfg: Dict[str, Any]) -> float:
+    """Convert a calibrated servo pulsewidth in microseconds to a joint angle in degrees."""
+    a_min = float(servo_cfg["angle_min"])
+    a_max = float(servo_cfg["angle_max"])
+    us_min = int(servo_cfg["us_min"])
+    us_max = int(servo_cfg["us_max"])
+    inverted = bool(servo_cfg.get("inverted", False))
+
+    span_us = us_max - us_min
+    if span_us == 0:
+        return a_min
+    norm = (float(pulsewidth_us) - us_min) / span_us
+    norm = max(0.0, min(1.0, norm))
+    if inverted:
+        norm = 1.0 - norm
+    return round(a_min + norm * (a_max - a_min), 2)
+
+
 def angle_to_steps(angle_deg: float, stepper_cfg: Dict[str, Any]) -> int:
     """Convert base angle in degrees to integer motor steps respecting soft limits."""
     min_a = float(stepper_cfg["min_angle_deg"])

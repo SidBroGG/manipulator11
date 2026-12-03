@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from rpi_client.actuators import MockPigpio, angle_to_pulsewidth  # noqa: E402
+from rpi_client.actuators import MockPigpio, angle_to_pulsewidth, pulsewidth_to_angle  # noqa: E402
 
 MIN_US = 500
 MAX_US = 2500
@@ -293,7 +293,7 @@ def calibrate(
     print("Servos:", ", ".join(names))
     print(
         "Commands: <name> | shoulder | +N / -N | <us_value> | min | mid | max | park | "
-        "speed <us/s> | sync | set_min | set_max | save | quit"
+        "speed <us/s> | sync | set_min | set_max | set_park | save | quit"
     )
 
     try:
@@ -384,6 +384,13 @@ def calibrate(
                 else:
                     cfg["us_max"] = current_us[active]
                     print(f"Updated {active}.us_max = {cfg['us_max']}")
+            elif cmd == "set_park":
+                axis = "shoulder" if active.startswith("shoulder_") else active
+                park_pose[axis] = pulsewidth_to_angle(current_us[active], cfg)
+                print(
+                    f"Updated poses.PARK.{axis} = {park_pose[axis]} deg "
+                    f"(from {active}={current_us[active]}us)"
+                )
             elif cmd == "save":
                 with open(path, "w", encoding="utf-8") as f:
                     json.dump(config, f, indent=2)
