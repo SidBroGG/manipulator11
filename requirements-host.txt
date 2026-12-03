@@ -1,0 +1,5 @@
+mediapipe==1.2.3
+opencv-python==5.1.0.95
+ultralytics==8.4.225
+numpy==2.5.5
+pyzmq==27.3.0

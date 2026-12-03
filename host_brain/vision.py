@@ -1,0 +1,199 @@
+"""Computer vision pipeline: MediaPipe Tasks HandLandmarker (VIDEO mode), ray-plane Z=0, and Visual Servoing."""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+try:
+    import cv2  # type: ignore
+except ImportError:
+    cv2 = None  # type: ignore
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class PointingGestureResult:
+    table_target_xyz: Tuple[float, float, float]
+    palm_deliver_xyz: Tuple[float, float, float]
+    confidence: float
+
+
+@dataclass
+class ObjectDetection:
+    cx: float
+    cy: float
+    bbox: Tuple[int, int, int, int]
+    error_px: Tuple[float, float]
+    label: str = "object"
+
+
+def intersect_ray_with_table_z0(
+    origin: np.ndarray,
+    direction: np.ndarray,
+    min_dist: float = 0.05,
+    max_dist: float = 1.5,
+) -> Optional[Tuple[float, float, float]]:
+    """Intersect 3D ray (origin + t * direction) with table plane Z = 0."""
+    dz = float(direction[2])
+    if abs(dz) < 1e-6:
+        return None
+    t = -float(origin[2]) / dz
+    if t < min_dist or t > max_dist:
+        return None
+    hit = origin + t * direction
+    return (float(hit[0]), float(hit[1]), 0.0)
+
+
+class VisionPipeline:
+    """Handles MediaPipe Tasks HandLandmarker (no mp.solutions) and YOLO26n / OpenCV object detection."""
+
+    def __init__(self, config: Dict[str, Any], mock: bool = False) -> None:
+        self.config = config
+        self.mock = mock
+        vis_cfg = config.get("vision", {})
+        net_cfg = config.get("network", {})
+        sensors_cfg = config.get("sensors", {})
+
+        self.width = int(net_cfg.get("video_width", 640))
+        self.height = int(net_cfg.get("video_height", 480))
+        self.laser_offset_px = sensors_cfg.get("laser_offset_px", [0, 12])
+
+        self._hand_landmarker = None
+        self._yolo = None
+        self._last_ts_ms = 0
+
+        if not mock:
+            self._init_mediapipe(vis_cfg.get("hand_landmarker_model", "models/hand_landmarker.task"))
+            self._init_yolo(vis_cfg.get("yolo_model", "yolo26n.pt"))
+
+    def _init_mediapipe(self, model_path: str) -> None:
+        if not Path(model_path).exists():
+            logger.warning("HandLandmarker model not found at %s; gesture detection disabled.", model_path)
+            return
+        try:
+            import mediapipe as mp  # type: ignore
+
+            BaseOptions = mp.tasks.BaseOptions
+            HandLandmarker = mp.tasks.vision.HandLandmarker
+            HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
+            VisionRunningMode = mp.tasks.vision.RunningMode
+
+            options = HandLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=model_path),
+                running_mode=VisionRunningMode.VIDEO,
+                num_hands=1,
+            )
+            self._hand_landmarker = HandLandmarker.create_from_options(options)
+            self._mp = mp
+            logger.info("Initialized MediaPipe Tasks HandLandmarker (VIDEO mode).")
+        except Exception as exc:
+            logger.warning("Failed to initialize MediaPipe HandLandmarker: %s", exc)
+
+    def _init_yolo(self, model_name: str) -> None:
+        try:
+            from ultralytics import YOLO  # type: ignore
+
+            if Path(model_name).exists():
+                self._yolo = YOLO(model_name)
+                logger.info("Loaded Ultralytics model %s.", model_name)
+        except Exception as exc:
+            logger.info("YOLO unavailable (%s); using OpenCV contour detector.", exc)
+
+    def detect_pointing_gesture(
+        self,
+        bgr_frame: np.ndarray,
+        camera_origin_xyz: Tuple[float, float, float] = (0.18, 0.0, 0.28),
+    ) -> Optional[PointingGestureResult]:
+        """Detect pointing finger via MediaPipe Tasks HandLandmarker and intersect ray with Z=0."""
+        if self._hand_landmarker is None or cv2 is None:
+            return None
+
+        rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
+        mp_image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb_frame)
+        ts_ms = max(self._last_ts_ms + 1, time.monotonic_ns() // 1_000_000)
+        self._last_ts_ms = ts_ms
+
+        result = self._hand_landmarker.detect_for_video(mp_image, ts_ms)
+        if not result.hand_landmarks:
+            return None
+
+        lm = result.hand_landmarks[0]
+        # Index finger: MCP (5) -> TIP (8), Wrist (0)
+        mcp = lm[5]
+        tip = lm[8]
+        wrist = lm[0]
+
+        # Project normalized image coordinates to an approximate camera-space 3D ray
+        ray_dir = np.array([
+            -(tip.y - mcp.y),
+            -(tip.x - mcp.x),
+            -0.6 + (tip.z - mcp.z),
+        ], dtype=float)
+        norm = np.linalg.norm(ray_dir)
+        if norm < 1e-6:
+            return None
+        ray_dir /= norm
+
+        origin = np.array(camera_origin_xyz, dtype=float)
+        hit = intersect_ray_with_table_z0(origin, ray_dir)
+        if hit is None:
+            return None
+
+        palm_xyz = (
+            float(origin[0] + 0.05),
+            float(origin[1] - (wrist.x - 0.5) * 0.3),
+            0.18,
+        )
+        return PointingGestureResult(table_target_xyz=hit, palm_deliver_xyz=palm_xyz, confidence=0.9)
+
+    def detect_target_object(self, bgr_frame: np.ndarray) -> Optional[ObjectDetection]:
+        """Detect object using YOLO26n or OpenCV fallback and compute pixel error to laser spot."""
+        target_x = self.width / 2.0 + float(self.laser_offset_px[0])
+        target_y = self.height / 2.0 + float(self.laser_offset_px[1])
+
+        if self._yolo is not None:
+            results = self._yolo.predict(bgr_frame, verbose=False, conf=0.4)
+            if results and len(results[0].boxes) > 0:
+                box = results[0].boxes[0]
+                x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+                cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                return ObjectDetection(
+                    cx=cx,
+                    cy=cy,
+                    bbox=(x1, y1, x2, y2),
+                    error_px=(cx - target_x, cy - target_y),
+                    label="yolo_obj",
+                )
+
+        if cv2 is None:
+            return None
+        # OpenCV fallback: detect largest saturated/colored contour (e.g., red/blue/green object on table)
+        hsv = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2HSV)
+        mask = cv2.inRange(hsv, np.array([0, 70, 50]), np.array([180, 255, 255]))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return None
+
+        largest = max(contours, key=cv2.contourArea)
+        if cv2.contourArea(largest) < 250:
+            return None
+
+        x, y, w, h = cv2.boundingRect(largest)
+        cx, cy = x + w / 2.0, y + h / 2.0
+        return ObjectDetection(
+            cx=cx,
+            cy=cy,
+            bbox=(x, y, x + w, y + h),
+            error_px=(cx - target_x, cy - target_y),
+            label="cv_obj",
+        )
+
+    def close(self) -> None:
+        if self._hand_landmarker is not None:
+            self._hand_landmarker.close()

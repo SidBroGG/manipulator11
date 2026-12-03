@@ -1,0 +1,5 @@
+# picamera2==0.3.39 рекомендуется устанавливать через apt (python3-picamera2) для совместимости с libcamera
+adafruit-circuitpython-vl53l0x==3.6.19
+pyzmq==27.3.0
+pigpio>=1.78
+numpy>=1.24.0

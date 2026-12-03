@@ -1,0 +1,130 @@
+"""Analytical Forward and Inverse Kinematics (FK/IK) for the 6-DOF manipulator."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Dict, Tuple
+
+
+@dataclass(frozen=True)
+class KinematicsResult:
+    base: float
+    shoulder: float
+    elbow: float
+    wrist_pitch: float
+    wrist_roll: float = 90.0
+
+    def to_dict(self) -> Dict[str, float]:
+        return {
+            "base": self.base,
+            "shoulder": self.shoulder,
+            "elbow": self.elbow,
+            "wrist_pitch": self.wrist_pitch,
+            "wrist_roll": self.wrist_roll,
+        }
+
+
+class ManipulatorKinematics:
+    """Analytical 6-DOF kinematics with workspace and joint limit validation."""
+
+    def __init__(self, config: Dict[str, Any]) -> None:
+        geom = config["geometry"]
+        self.H_base = float(geom["H_base_m"])
+        self.L1 = float(geom["L1_m"])
+        self.L2 = float(geom["L2_m"])
+        self.L3 = float(geom["L3_m"])
+        self.servos_cfg = config["servos"]
+        self.stepper_cfg = config["stepper"]
+
+    def forward_kinematics(
+        self,
+        base_deg: float,
+        shoulder_deg: float,
+        elbow_deg: float,
+        wrist_pitch_deg: float,
+    ) -> Tuple[float, float, float]:
+        """Compute end-effector (x, y, z) in meters from joint angles in degrees."""
+        a1 = math.radians(shoulder_deg)
+        a2 = a1 - math.radians(180.0 - elbow_deg)
+        a3 = a2 + math.radians(wrist_pitch_deg - 90.0)
+
+        r = self.L1 * math.cos(a1) + self.L2 * math.cos(a2) + self.L3 * math.cos(a3)
+        z = self.H_base + self.L1 * math.sin(a1) + self.L2 * math.sin(a2) + self.L3 * math.sin(a3)
+
+        b = math.radians(base_deg)
+        x = r * math.cos(b)
+        y = r * math.sin(b)
+        return (x, y, z)
+
+    def inverse_kinematics(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        pitch_deg: float = -75.0,
+        roll_deg: float = 90.0,
+    ) -> KinematicsResult:
+        """Compute joint angles (degrees) for target (x, y, z) in meters and world wrist pitch."""
+        base_deg = math.degrees(math.atan2(y, x)) if (abs(x) > 1e-9 or abs(y) > 1e-9) else 0.0
+        r_total = math.hypot(x, y)
+
+        a3 = math.radians(pitch_deg)
+        r_w = r_total - self.L3 * math.cos(a3)
+        z_w = z - self.H_base - self.L3 * math.sin(a3)
+
+        d = math.hypot(r_w, z_w)
+        min_reach = abs(self.L1 - self.L2) + 1e-6
+        max_reach = self.L1 + self.L2 - 1e-6
+        if d < min_reach or d > max_reach:
+            raise ValueError(
+                f"Target ({x:.3f}, {y:.3f}, {z:.3f}) out of reach: wrist dist={d:.3f}m, "
+                f"allowed=[{min_reach:.3f}, {max_reach:.3f}]"
+            )
+
+        cos_elbow = (self.L1**2 + self.L2**2 - d**2) / (2.0 * self.L1 * self.L2)
+        cos_elbow = max(-1.0, min(1.0, cos_elbow))
+        elbow_deg = math.degrees(math.acos(cos_elbow))
+
+        beta = math.atan2(z_w, r_w)
+        cos_gamma = (self.L1**2 + d**2 - self.L2**2) / (2.0 * self.L1 * d)
+        cos_gamma = max(-1.0, min(1.0, cos_gamma))
+        gamma = math.acos(cos_gamma)
+
+        # Elbow-up configuration
+        a1 = beta + gamma
+        shoulder_deg = math.degrees(a1)
+        a2 = a1 - math.radians(180.0 - elbow_deg)
+        wrist_pitch_deg = math.degrees(a3 - a2) + 90.0
+
+        self._validate_limits(base_deg, shoulder_deg, elbow_deg, wrist_pitch_deg, roll_deg)
+        return KinematicsResult(
+            base=round(base_deg, 3),
+            shoulder=round(shoulder_deg, 3),
+            elbow=round(elbow_deg, 3),
+            wrist_pitch=round(wrist_pitch_deg, 3),
+            wrist_roll=round(roll_deg, 3),
+        )
+
+    def _validate_limits(
+        self,
+        base_deg: float,
+        shoulder_deg: float,
+        elbow_deg: float,
+        wrist_pitch_deg: float,
+        roll_deg: float,
+    ) -> None:
+        if not (self.stepper_cfg["min_angle_deg"] <= base_deg <= self.stepper_cfg["max_angle_deg"]):
+            raise ValueError(f"Base angle {base_deg:.1f} outside soft limits")
+        checks = {
+            "shoulder_a": shoulder_deg,
+            "elbow": elbow_deg,
+            "wrist_pitch": wrist_pitch_deg,
+            "wrist_roll": roll_deg,
+        }
+        for name, val in checks.items():
+            cfg = self.servos_cfg[name]
+            if not (cfg["angle_min"] <= val <= cfg["angle_max"]):
+                raise ValueError(
+                    f"Joint {name}={val:.1f} outside [{cfg['angle_min']}, {cfg['angle_max']}]"
+                )

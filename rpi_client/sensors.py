@@ -1,0 +1,112 @@
+"""Sensor drivers for VL53L0X (I2C High-Speed + median filter) and OV5647 (picamera2)."""
+
+from __future__ import annotations
+
+import logging
+import statistics
+import time
+from collections import deque
+from typing import Any, Deque, Dict, Optional
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+class Rangefinder:
+    """VL53L0X laser rangefinder wrapper with High-Speed timing budget and median filter."""
+
+    def __init__(self, config: Dict[str, Any], mock: bool = False) -> None:
+        self.mock = mock
+        sensors_cfg = config.get("sensors", {})
+        self.timing_budget_us = max(20000, int(sensors_cfg.get("vl53l0x_timing_budget_us", 20000)))
+        window_size = max(1, int(sensors_cfg.get("vl53l0x_median_window", 5)))
+        self._window: Deque[float] = deque(maxlen=window_size)
+        self._mock_distance_mm = 150.0
+        self._sensor = None
+
+        if not mock:
+            try:
+                import board  # type: ignore
+                import busio  # type: ignore
+                import adafruit_vl53l0x  # type: ignore
+
+                i2c = busio.I2C(board.SCL, board.SDA)
+                self._sensor = adafruit_vl53l0x.VL53L0X(i2c)
+                self._sensor.measurement_timing_budget = self.timing_budget_us
+            except Exception as exc:
+                raise RuntimeError(f"Failed to initialize VL53L0X on I2C: {exc}") from exc
+
+    def set_mock_distance_mm(self, distance_mm: float) -> None:
+        self._mock_distance_mm = float(distance_mm)
+
+    def read_mm(self) -> float:
+        """Read raw distance in mm and return median-filtered value."""
+        if self.mock or self._sensor is None:
+            raw = self._mock_distance_mm
+        else:
+            raw = float(self._sensor.range)
+        self._window.append(raw)
+        return float(statistics.median(self._window))
+
+
+class CameraStreamer:
+    """OV5647 MIPI CSI camera wrapper using picamera2 at 640x480 @ 30 FPS."""
+
+    def __init__(self, config: Dict[str, Any], mock: bool = False) -> None:
+        self.mock = mock
+        net_cfg = config.get("network", {})
+        self.width = int(net_cfg.get("video_width", 640))
+        self.height = int(net_cfg.get("video_height", 480))
+        self.fps = int(net_cfg.get("video_fps", 30))
+        self.jpeg_quality = int(net_cfg.get("jpeg_quality", 80))
+        self._picam2 = None
+        self._cv2 = None
+
+        try:
+            import cv2  # type: ignore
+            self._cv2 = cv2
+        except ImportError:
+            self._cv2 = None
+
+        if not mock:
+            try:
+                from picamera2 import Picamera2  # type: ignore
+
+                self._picam2 = Picamera2()
+                video_cfg = self._picam2.create_video_configuration(
+                    main={"size": (self.width, self.height), "format": "RGB888"},
+                    buffer_count=4,
+                    fps=self.fps,
+                )
+                self._picam2.configure(video_cfg)
+                self._picam2.start()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Failed to initialize picamera2 (install via 'sudo apt install python3-picamera2'): {exc}"
+                ) from exc
+
+    def capture_jpeg(self) -> bytes:
+        """Capture a 640x480 frame and return JPEG-encoded bytes for low-latency ZMQ transport."""
+        if self.mock or self._picam2 is None:
+            frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+            if self._cv2 is not None:
+                ts = f"MOCK OV5647 {time.strftime('%H:%M:%S')}"
+                self._cv2.putText(frame, ts, (20, 40), self._cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+                self._cv2.circle(frame, (self.width // 2 + 40, self.height // 2), 25, (0, 0, 255), -1)
+        else:
+            rgb = self._picam2.capture_array("main")
+            frame = rgb[:, :, ::-1] if self._cv2 is not None else rgb
+
+        if self._cv2 is not None:
+            ok, buf = self._cv2.imencode(".jpg", frame, [int(self._cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
+            if ok:
+                return buf.tobytes()
+        return frame.tobytes()
+
+    def close(self) -> None:
+        if self._picam2 is not None:
+            try:
+                self._picam2.stop()
+            except Exception:
+                pass
