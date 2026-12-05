@@ -51,7 +51,8 @@ class ManipulatorFSM:
         detection: Optional[ObjectDetection],
     ) -> Dict[str, Any]:
         """Compute next command dict for RPi based on current state, telemetry, and vision."""
-        distance_mm = float(telemetry.get("distance_mm", 200.0))
+        raw_dist = telemetry.get("distance_mm")
+        distance_mm = float(raw_dist) if raw_dist is not None else 200.0
 
         if self.state == ArmState.PARK:
             return {"cmd": "move_pose", "pose": "PARK"}

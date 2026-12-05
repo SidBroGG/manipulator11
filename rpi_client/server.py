@@ -32,7 +32,11 @@ def run_server(config_path: str, mock: bool = False) -> None:
     fps = int(net_cfg.get("video_fps", 30))
 
     actuators = ActuatorController(config, mock=mock)
-    rangefinder = Rangefinder(config, mock=mock)
+    try:
+        rangefinder: Rangefinder | None = Rangefinder(config, mock=mock)
+    except Exception as exc:
+        logger.warning("VL53L0X rangefinder unavailable (%s); continuing without rangefinder", exc)
+        rangefinder = None
     camera = CameraStreamer(config, mock=mock)
 
     ctx = zmq.Context()
@@ -84,13 +88,22 @@ def run_server(config_path: str, mock: bool = False) -> None:
             elif cmd == "get_telemetry":
                 actuators.feed_watchdog()
                 state = actuators.get_state()
-                if mock:
-                    shoulder_deg = float(state["angles"].get("shoulder", 75.0))
-                    # Simulate object approaching laser sensor as shoulder lowers toward table
-                    sim_mm = max(40.0, min(200.0, 40.0 + (shoulder_deg - 25.0) * 3.0))
-                    rangefinder.set_mock_distance_mm(sim_mm)
                 resp["state"] = state
-                resp["distance_mm"] = round(rangefinder.read_mm(), 2)
+                if rangefinder is None:
+                    resp["distance_mm"] = None
+                    resp["rangefinder_error"] = "VL53L0X rangefinder unavailable"
+                else:
+                    if mock:
+                        shoulder_deg = float(state["angles"].get("shoulder", 75.0))
+                        # Simulate object approaching laser sensor as shoulder lowers toward table
+                        sim_mm = max(40.0, min(200.0, 40.0 + (shoulder_deg - 25.0) * 3.0))
+                        rangefinder.set_mock_distance_mm(sim_mm)
+                    try:
+                        resp["distance_mm"] = round(rangefinder.read_mm(), 2)
+                    except Exception as exc:
+                        logger.warning("Rangefinder read failed: %s", exc)
+                        resp["distance_mm"] = None
+                        resp["rangefinder_error"] = str(exc)
             elif cmd == "shutdown":
                 logger.info("Shutdown command received; parking safely...")
                 rep_sock.send_json({"ok": True, "status": "parking"})
@@ -105,6 +118,8 @@ def run_server(config_path: str, mock: bool = False) -> None:
         stop_event.set()
         vid_thread.join(timeout=1.0)
         camera.close()
+        if rangefinder is not None:
+            rangefinder.close()
         actuators.safe_park_and_shutdown()
         rep_sock.close(linger=0)
         pub_sock.close(linger=0)

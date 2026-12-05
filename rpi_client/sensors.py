@@ -34,6 +34,7 @@ class Rangefinder:
                 i2c = busio.I2C(board.SCL, board.SDA)
                 self._sensor = adafruit_vl53l0x.VL53L0X(i2c)
                 self._sensor.measurement_timing_budget = self.timing_budget_us
+                self._sensor.start_continuous()
             except Exception as exc:
                 raise RuntimeError(f"Failed to initialize VL53L0X on I2C: {exc}") from exc
 
@@ -48,6 +49,13 @@ class Rangefinder:
             raw = float(self._sensor.range)
         self._window.append(raw)
         return float(statistics.median(self._window))
+
+    def close(self) -> None:
+        if self._sensor is not None:
+            try:
+                self._sensor.stop_continuous()
+            except Exception:
+                pass
 
 
 class CameraStreamer:
@@ -95,8 +103,8 @@ class CameraStreamer:
                 self._cv2.putText(frame, ts, (20, 40), self._cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
                 self._cv2.circle(frame, (self.width // 2 + 40, self.height // 2), 25, (0, 0, 255), -1)
         else:
-            rgb = self._picam2.capture_array("main")
-            frame = rgb[:, :, ::-1] if self._cv2 is not None else rgb
+            # Picamera2's RGB888 format stores pixels in BGR byte order, matching OpenCV.
+            frame = self._picam2.capture_array("main")
 
         if self._cv2 is not None:
             ok, buf = self._cv2.imencode(".jpg", frame, [int(self._cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
@@ -108,5 +116,9 @@ class CameraStreamer:
         if self._picam2 is not None:
             try:
                 self._picam2.stop()
+            except Exception:
+                pass
+            try:
+                self._picam2.close()
             except Exception:
                 pass

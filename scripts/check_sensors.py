@@ -118,6 +118,8 @@ def check_rangefinder_local(
                 time.sleep(interval_s)
     except Exception as exc:
         return RangefinderReport(ok=False, samples=readings, error=str(exc))
+    finally:
+        rf.close()
 
     elapsed = max(1e-6, time.monotonic() - t_start)
     return RangefinderReport(
@@ -205,6 +207,8 @@ def check_remote(
                     resp = req.recv_json()
                     if not resp.get("ok"):
                         raise RuntimeError(f"Server error: {resp}")
+                    if resp.get("distance_mm") is None:
+                        raise RuntimeError(resp.get("rangefinder_error") or "Rangefinder unavailable on server")
                     readings.append(float(resp["distance_mm"]))
                     if interval_s > 0 and i + 1 < samples:
                         time.sleep(interval_s)

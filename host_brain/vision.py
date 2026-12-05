@@ -66,6 +66,7 @@ class VisionPipeline:
 
         self._hand_landmarker = None
         self._yolo = None
+        self._yolo_classes = vis_cfg.get("yolo_classes")
         self._last_ts_ms = 0
 
         if not mock:
@@ -99,9 +100,8 @@ class VisionPipeline:
         try:
             from ultralytics import YOLO  # type: ignore
 
-            if Path(model_name).exists():
-                self._yolo = YOLO(model_name)
-                logger.info("Loaded Ultralytics model %s.", model_name)
+            self._yolo = YOLO(model_name)
+            logger.info("Loaded Ultralytics model %s.", model_name)
         except Exception as exc:
             logger.info("YOLO unavailable (%s); using OpenCV contour detector.", exc)
 
@@ -158,8 +158,13 @@ class VisionPipeline:
         target_y = self.height / 2.0 + float(self.laser_offset_px[1])
 
         if self._yolo is not None:
-            results = self._yolo.predict(bgr_frame, verbose=False, conf=0.4)
-            if results and len(results[0].boxes) > 0:
+            results = self._yolo.predict(
+                bgr_frame,
+                verbose=False,
+                conf=0.4,
+                classes=self._yolo_classes,
+            )
+            if results and results[0].boxes is not None and len(results[0].boxes) > 0:
                 box = results[0].boxes[0]
                 x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
                 cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0

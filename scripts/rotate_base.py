@@ -150,6 +150,7 @@ def run_base_control(
         req_sock = zmq_ctx.socket(zmq.REQ)
         req_sock.RCVTIMEO = 2000
         req_sock.SNDTIMEO = 2000
+        req_sock.LINGER = 0
         host = net_cfg["rpi_host"]
         port = int(net_cfg["cmd_port"])
         req_sock.connect(f"tcp://{host}:{port}")

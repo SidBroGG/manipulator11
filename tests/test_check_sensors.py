@@ -47,6 +47,29 @@ class TestCheckSensors(unittest.TestCase):
             rc = main(["--config", str(CONFIG_PATH), "--only-rangefinder", "--samples", "2", "--interval", "0"])
         self.assertEqual(rc, 1)
 
+    def test_main_only_camera_succeeds_when_rangefinder_broken(self) -> None:
+        with (
+            patch("scripts.check_sensors.Rangefinder", side_effect=RuntimeError("No I2C device")),
+            patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            rc = main(
+                ["--config", str(CONFIG_PATH), "--mock", "--only-camera", "--frames", "2"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertIn("[OV5647 Camera]       : OK", stdout.getvalue())
+
+    def test_main_checks_camera_even_if_rangefinder_fails(self) -> None:
+        with (
+            patch("scripts.check_sensors.Rangefinder", side_effect=RuntimeError("No I2C device")),
+            patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            rc = main(["--config", str(CONFIG_PATH), "--samples", "2", "--frames", "2", "--interval", "0"])
+        self.assertEqual(rc, 1)
+        out = stdout.getvalue()
+        self.assertIn("[VL53L0X Rangefinder] : FAIL", out)
+        # In non-mock mode CameraStreamer may also fail on Windows, so verify camera check actually ran
+        self.assertIn("[OV5647 Camera]", out)
+
 
 if __name__ == "__main__":
     unittest.main()
