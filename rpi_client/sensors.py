@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import statistics
+import threading
 import time
 from collections import deque
 from typing import Any, Deque, Dict, Optional
@@ -58,8 +60,41 @@ class Rangefinder:
                 pass
 
 
+class _JpegStreamOutput(io.BufferedIOBase):
+    """Thread-safe in-memory sink for picamera2 FileOutput that keeps the latest JPEG frame."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cond = threading.Condition()
+        self._frame: Optional[bytes] = None
+        self._seq: int = 0
+        self._last_read_seq: int = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, buf: Any) -> int:
+        data = bytes(buf)
+        if data:
+            with self._cond:
+                self._frame = data
+                self._seq += 1
+                self._cond.notify_all()
+        return len(buf)
+
+    def read_frame(self, timeout: float = 2.0) -> bytes:
+        with self._cond:
+            target_seq = self._last_read_seq
+            if self._seq == target_seq:
+                self._cond.wait(timeout=timeout)
+            if self._frame is None:
+                raise RuntimeError("Timed out waiting for camera frame")
+            self._last_read_seq = self._seq
+            return self._frame
+
+
 class CameraStreamer:
-    """OV5647 MIPI CSI camera wrapper using picamera2 at 640x480 @ 30 FPS."""
+    """OV5647 MIPI CSI camera wrapper using picamera2 hardware MJPEG encoder at 640x480 @ 30 FPS."""
 
     def __init__(self, config: Dict[str, Any], mock: bool = False) -> None:
         self.mock = mock
@@ -69,6 +104,7 @@ class CameraStreamer:
         self.fps = int(net_cfg.get("video_fps", 30))
         self.jpeg_quality = int(net_cfg.get("jpeg_quality", 80))
         self._picam2 = None
+        self._stream_output: Optional[_JpegStreamOutput] = None
         self._cv2 = None
 
         try:
@@ -82,20 +118,54 @@ class CameraStreamer:
                 from picamera2 import Picamera2  # type: ignore
 
                 self._picam2 = Picamera2()
-                video_cfg = self._picam2.create_video_configuration(
-                    main={"size": (self.width, self.height), "format": "RGB888"},
-                    buffer_count=4,
-                    controls={"FrameRate": self.fps},
-                )
-                self._picam2.configure(video_cfg)
-                self._picam2.start()
+                try:
+                    from picamera2.encoders import JpegEncoder, MJPEGEncoder, Quality  # type: ignore
+                    from picamera2.outputs import FileOutput  # type: ignore
+                    has_encoders = hasattr(self._picam2, "start_recording")
+                except ImportError:
+                    has_encoders = False
+
+                if has_encoders:
+                    video_cfg = self._picam2.create_video_configuration(
+                        main={"size": (self.width, self.height), "format": "YUV420"},
+                        buffer_count=4,
+                        controls={"FrameRate": self.fps},
+                    )
+                    self._picam2.configure(video_cfg)
+                    self._stream_output = _JpegStreamOutput()
+
+                    if self.jpeg_quality >= 85:
+                        quality = Quality.HIGH
+                    elif self.jpeg_quality >= 60:
+                        quality = Quality.MEDIUM
+                    else:
+                        quality = Quality.LOW
+
+                    try:
+                        encoder = MJPEGEncoder()
+                        self._picam2.start_recording(encoder, FileOutput(self._stream_output), quality=quality)
+                    except Exception as enc_exc:
+                        logger.warning("MJPEGEncoder unavailable (%s); falling back to JpegEncoder", enc_exc)
+                        encoder = JpegEncoder(num_threads=4)
+                        self._picam2.start_recording(encoder, FileOutput(self._stream_output), quality=quality)
+                else:
+                    video_cfg = self._picam2.create_video_configuration(
+                        main={"size": (self.width, self.height), "format": "RGB888"},
+                        buffer_count=4,
+                        controls={"FrameRate": self.fps},
+                    )
+                    self._picam2.configure(video_cfg)
+                    self._picam2.start()
             except Exception as exc:
                 raise RuntimeError(
                     f"Failed to initialize picamera2 (install via 'sudo apt install python3-picamera2'): {exc}"
                 ) from exc
 
     def capture_jpeg(self) -> bytes:
-        """Capture a 640x480 frame and return JPEG-encoded bytes for low-latency ZMQ transport."""
+        """Return the latest 640x480 JPEG-encoded frame for low-latency ZMQ transport."""
+        if not self.mock and self._stream_output is not None:
+            return self._stream_output.read_frame(timeout=2.0)
+
         if self.mock or self._picam2 is None:
             frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
             if self._cv2 is not None:
@@ -114,10 +184,16 @@ class CameraStreamer:
 
     def close(self) -> None:
         if self._picam2 is not None:
-            try:
-                self._picam2.stop()
-            except Exception:
-                pass
+            if self._stream_output is not None and hasattr(self._picam2, "stop_recording"):
+                try:
+                    self._picam2.stop_recording()
+                except Exception:
+                    pass
+            elif hasattr(self._picam2, "stop"):
+                try:
+                    self._picam2.stop()
+                except Exception:
+                    pass
             try:
                 self._picam2.close()
             except Exception:

@@ -281,6 +281,77 @@ class TestCheckSensors(unittest.TestCase):
         self.assertEqual(rc, 0)
         mock_live.assert_called_once()
 
+    def test_camera_streamer_uses_mjpeg_encoder_when_available(self) -> None:
+        """CameraStreamer uses picamera2 MJPEGEncoder + YUV420 when encoders package is available."""
+        state: dict = {}
+
+        class FakePicamera2:
+            def create_video_configuration(self, *, main=None, buffer_count=None, controls=None):
+                state["main"] = main
+                state["controls"] = controls
+                return {"main": main}
+
+            def configure(self, cfg):
+                state["configured"] = cfg
+
+            def start_recording(self, encoder, output, quality=None):
+                state["encoder"] = encoder
+                state["output"] = output
+                state["quality"] = quality
+                output.write(b"\xff\xd8\xff\xd9")
+
+            def stop_recording(self):
+                state["stopped"] = True
+
+            def close(self):
+                state["closed"] = True
+
+        class FakeQuality:
+            LOW = 1
+            MEDIUM = 2
+            HIGH = 3
+
+        class FakeMJPEGEncoder:
+            pass
+
+        class FakeJpegEncoder:
+            def __init__(self, num_threads=4):
+                self.num_threads = num_threads
+
+        class FakeFileOutput:
+            def __init__(self, target):
+                self.target = target
+
+            def write(self, buf):
+                return self.target.write(buf)
+
+        fake_picam = types.ModuleType("picamera2")
+        fake_picam.Picamera2 = FakePicamera2
+        fake_encoders = types.ModuleType("picamera2.encoders")
+        fake_encoders.MJPEGEncoder = FakeMJPEGEncoder
+        fake_encoders.JpegEncoder = FakeJpegEncoder
+        fake_encoders.Quality = FakeQuality
+        fake_outputs = types.ModuleType("picamera2.outputs")
+        fake_outputs.FileOutput = FakeFileOutput
+
+        with patch.dict(
+            sys.modules,
+            {
+                "picamera2": fake_picam,
+                "picamera2.encoders": fake_encoders,
+                "picamera2.outputs": fake_outputs,
+            },
+        ):
+            cam = CameraStreamer(self.config, mock=False)
+            frame = cam.capture_jpeg()
+            cam.close()
+
+        self.assertEqual(state["main"]["format"], "YUV420")
+        self.assertIsInstance(state["encoder"], FakeMJPEGEncoder)
+        self.assertEqual(frame, b"\xff\xd8\xff\xd9")
+        self.assertTrue(state.get("stopped"))
+        self.assertTrue(state.get("closed"))
+
 
 if __name__ == "__main__":
     unittest.main()
