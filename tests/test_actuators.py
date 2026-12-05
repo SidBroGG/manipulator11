@@ -44,13 +44,10 @@ class TestActuators(unittest.TestCase):
         ctrl = ActuatorController(
             self.config, mock=True, pi_factory=lambda: mock_pi, register_signals=False
         )
-        # Immediately active PWM on startup for all servos except shoulder_b (idle)
+        # Immediately active PWM on startup for all servos (including load-bearing shoulder_b)
         for name, cfg in self.config["servos"].items():
             pw = mock_pi.get_servo_pulsewidth(cfg["gpio"])
-            if name == "shoulder_b":
-                self.assertEqual(pw, 0, "shoulder_b PWM must be 0 when idle")
-            else:
-                self.assertGreater(pw, 0, f"{name} PWM not active")
+            self.assertGreater(pw, 0, f"{name} PWM not active")
 
         # Move to LOOKOUT: both shoulder_a and shoulder_b must be active while moving
         ctrl.move_to_pose("LOOKOUT", from_host=True)
@@ -62,9 +59,9 @@ class TestActuators(unittest.TestCase):
             ctrl.step_tick(0.02)
 
         self.assertFalse(ctrl.is_at_pose("PARK"))
-        # Once idle at LOOKOUT, only shoulder_a holds position; shoulder_b is released
+        # Once idle at LOOKOUT, both shoulder_a and shoulder_b continue holding position
         self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_a"]["gpio"]), 0)
-        self.assertEqual(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
+        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
 
         # Safe shutdown must park first, THEN set pulsewidths to 0
         ctrl.safe_park_and_shutdown(timeout_s=5.0)
@@ -85,13 +82,55 @@ class TestActuators(unittest.TestCase):
         triggered = ctrl.check_watchdog()
         self.assertTrue(triggered)
         self.assertTrue(ctrl.get_state()["watchdog_triggered"])
-        # Load-bearing servos must STILL have active PWM (> 0), except shoulder_b when frozen/idle
+        # All load-bearing servos (including shoulder_b) must STILL have active PWM (> 0)
         for name, cfg in self.config["servos"].items():
-            if name == "shoulder_b":
-                self.assertEqual(mock_pi.get_servo_pulsewidth(cfg["gpio"]), 0)
-            elif cfg.get("load_bearing"):
-                self.assertGreater(mock_pi.get_servo_pulsewidth(cfg["gpio"]), 0)
+            if cfg.get("load_bearing"):
+                self.assertGreater(
+                    mock_pi.get_servo_pulsewidth(cfg["gpio"]),
+                    0,
+                    f"load-bearing {name} dropped PWM during watchdog",
+                )
         ctrl.safe_park_and_shutdown(timeout_s=5.0)
+
+    def test_pi_without_output_attr_and_idempotent_shutdown(self) -> None:
+        class RealLikePi:
+            def __init__(self) -> None:
+                self.stop_calls = 0
+                self.modes = {}
+                self.pulsewidths = {}
+
+            def set_mode(self, gpio: int, mode: int) -> int:
+                self.modes[gpio] = mode
+                return 0
+
+            def write(self, gpio: int, level: int) -> int:
+                return 0
+
+            def gpio_trigger(self, gpio: int, pulse_len: int = 10, level: int = 1) -> int:
+                return 0
+
+            def set_servo_pulsewidth(self, gpio: int, pulsewidth: int) -> int:
+                self.pulsewidths[gpio] = pulsewidth
+                return 0
+
+            def stop(self) -> None:
+                self.stop_calls += 1
+
+        pi = RealLikePi()
+        ctrl = ActuatorController(
+            self.config, mock=True, pi_factory=lambda: pi, register_signals=False
+        )
+        self.assertEqual(pi.modes[self.config["stepper"]["gpio_step"]], 1)
+        self.assertEqual(pi.modes[self.config["stepper"]["gpio_dir"]], 1)
+
+        ctrl.move_to_pose("LOOKOUT", from_host=True)
+        for _ in range(50):
+            ctrl.step_tick(0.02)
+
+        # Even if parking times out (timeout_s=0.0), second shutdown call must be a no-op
+        ctrl.safe_park_and_shutdown(timeout_s=0.0)
+        ctrl.safe_park_and_shutdown(timeout_s=0.0)
+        self.assertEqual(pi.stop_calls, 1)
 
 
 if __name__ == "__main__":
