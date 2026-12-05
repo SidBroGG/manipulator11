@@ -85,7 +85,7 @@ class CameraStreamer:
                 video_cfg = self._picam2.create_video_configuration(
                     main={"size": (self.width, self.height), "format": "RGB888"},
                     buffer_count=4,
-                    fps=self.fps,
+                    controls={"FrameRate": self.fps},
                 )
                 self._picam2.configure(video_cfg)
                 self._picam2.start()

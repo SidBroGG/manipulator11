@@ -2,11 +2,14 @@
 
 import io
 import json
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from rpi_client.sensors import CameraStreamer
 from scripts.check_sensors import check_camera_local, check_rangefinder_local, main
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
@@ -69,6 +72,42 @@ class TestCheckSensors(unittest.TestCase):
         self.assertIn("[VL53L0X Rangefinder] : FAIL", out)
         # In non-mock mode CameraStreamer may also fail on Windows, so verify camera check actually ran
         self.assertIn("[OV5647 Camera]", out)
+
+    def test_camera_streamer_sets_framerate_via_controls(self) -> None:
+        """Picamera2.create_video_configuration on Bookworm/older releases lacks an fps kwarg."""
+        captured_kwargs = {}
+
+        class FakePicamera2:
+            def create_video_configuration(self, *, main=None, buffer_count=None, controls=None):
+                captured_kwargs["main"] = main
+                captured_kwargs["buffer_count"] = buffer_count
+                captured_kwargs["controls"] = controls
+                return {"main": main, "buffer_count": buffer_count, "controls": controls}
+
+            def configure(self, cfg):
+                captured_kwargs["configured"] = cfg
+
+            def start(self):
+                captured_kwargs["started"] = True
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+        fake_mod = types.ModuleType("picamera2")
+        fake_mod.Picamera2 = FakePicamera2
+
+        with patch.dict(sys.modules, {"picamera2": fake_mod}):
+            cam = CameraStreamer(self.config, mock=False)
+            cam.close()
+
+        self.assertTrue(captured_kwargs.get("started"))
+        self.assertEqual(
+            captured_kwargs["controls"],
+            {"FrameRate": int(self.config["network"]["video_fps"])},
+        )
 
 
 if __name__ == "__main__":
