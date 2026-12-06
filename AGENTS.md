@@ -2,7 +2,7 @@
 
 ## 1. Архитектура системы
 Система разделена на два узла с минимальной задержкой:
-- **Тонкий клиент (`rpi_client/`) на Raspberry Pi Zero 2 W**:
+- **Тонкий клиент (`rpi_client/`) на Raspberry Pi Zero 1.1 W**:
   - Аппаратное управление приводами (шаговый двигатель + 6 сервоприводов) строго через DMA-демон `pigpio` (без `RPi.GPIO`).
   - Опрос лазерного дальномера `VL53L0X` по I2C в режиме High-Speed с медианным фильтром.
   - Захват и стриминг видео `640x480 @ 30 FPS` с камеры `OV5647` через `picamera2`.
@@ -39,12 +39,12 @@
   - `ultralytics==8.4.225` (модель `yolo26n` или OpenCV-детектор)
   - `numpy==2.5.5`
   - `pyzmq==27.3.0`
-- **Raspberry Pi Zero 2 W**:
+- **Raspberry Pi Zero 1.1 W**:
   - `picamera2==0.3.39` (установка через `sudo apt install python3-picamera2` для совместимости с `libcamera`)
   - `adafruit-circuitpython-vl53l0x==3.6.19`
   - `pyzmq==27.3.0`
   - Демон `pigpio` (`pigpiod`)
-  - **Важно по ОС**: в Raspberry Pi OS **Trixie** пакет `pigpio` удалён из `apt`. Для RPi Zero 2 W требуется сборка `pigpio v79` из исходников или использование образа **Raspberry Pi OS Bookworm**.
+  - **Важно по ОС**: в Raspberry Pi OS **Trixie** пакет `pigpio` удалён из `apt`. Для RPi Zero 1.1 W требуется сборка `pigpio v79` из исходников или использование образа **Raspberry Pi OS Bookworm**.
 
 ## 4. Правила безопасности и разработки
 1. **Защита от складывания под собственным весом**: несущие сервы (`Shoulder A`, `Shoulder B`, `Elbow`, `Wrist Pitch`) **всегда** находятся под активным удержанием ШИМ на протяжении всей работы (простой, обзор, потеря связи).

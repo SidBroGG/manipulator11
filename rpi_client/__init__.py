@@ -1,1 +1,1 @@
-"""Thin-client package for Raspberry Pi Zero 2 W."""
+"""Thin-client package for Raspberry Pi Zero 1.1 W."""

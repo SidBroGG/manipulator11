@@ -1,4 +1,4 @@
-"""ZeroMQ server for Raspberry Pi Zero 2 W: commands/telemetry (REP) + video stream (PUB)."""
+"""ZeroMQ server for Raspberry Pi Zero 1.1 W: commands/telemetry (REP) + video stream (PUB)."""
 
 from __future__ import annotations
 
@@ -127,7 +127,7 @@ def run_server(config_path: str, mock: bool = False) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="RPi Zero 2 W 6-DOF Manipulator Thin Client")
+    parser = argparse.ArgumentParser(description="RPi Zero 1.1 W 6-DOF Manipulator Thin Client")
     parser.add_argument("--config", default="config.json", help="Path to config.json")
     parser.add_argument("--mock", action="store_true", help="Run without physical hardware")
     args = parser.parse_args()

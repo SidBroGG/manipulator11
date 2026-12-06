@@ -11,7 +11,7 @@
     "video_port": 5556,
     "video_width": 640,
     "video_height": 480,
-    "video_fps": 30,
+    "video_fps": 20,
     "jpeg_quality": 80
   },
   "safety": {
