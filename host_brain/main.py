@@ -109,8 +109,10 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
             gesture = None
             detection = None
             if frame is not None:
-                gesture = vision.detect_pointing_gesture(frame)
-                detection = vision.detect_target_object(frame)
+                if fsm.state == ArmState.LOOKOUT:
+                    gesture = vision.detect_pointing_gesture(frame)
+                elif fsm.state in (ArmState.SLEW_SEARCH, ArmState.VISUAL_SERVO):
+                    detection = vision.detect_target_object(frame)
 
             if mock and not mock_triggered and fsm.state == ArmState.LOOKOUT:
                 gesture = PointingGestureResult(
@@ -127,6 +129,8 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
 
             if not no_gui and frame is not None:
                 cv2.putText(frame, f"STATE: {fsm.state.name}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+                if fsm.state == ArmState.LOOKOUT or gesture is not None:
+                    vision.draw_gesture_overlay(frame, gesture)
                 if detection is not None:
                     x1, y1, x2, y2 = detection.bbox
                     cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)

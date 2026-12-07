@@ -16,6 +16,15 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+# Standard 21-point hand skeleton connections (avoids deprecated mp.solutions)
+_HAND_CONNECTIONS: Tuple[Tuple[int, int], ...] = (
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (0, 17), (13, 17), (17, 18), (18, 19), (19, 20),
+)
+
 
 @dataclass
 class PointingGestureResult:
@@ -68,6 +77,8 @@ class VisionPipeline:
         self._yolo = None
         self._yolo_classes = vis_cfg.get("yolo_classes")
         self._last_ts_ms = 0
+        self._last_hand_landmarks: Optional[list[Tuple[float, float]]] = None
+        self._last_gesture_hit: Optional[Tuple[float, float, float]] = None
 
         if not mock:
             self._init_mediapipe(vis_cfg.get("hand_landmarker_model", "models/hand_landmarker.task"))
@@ -111,6 +122,8 @@ class VisionPipeline:
         camera_origin_xyz: Tuple[float, float, float] = (0.18, 0.0, 0.28),
     ) -> Optional[PointingGestureResult]:
         """Detect pointing finger via MediaPipe Tasks HandLandmarker and intersect ray with Z=0."""
+        self._last_hand_landmarks = None
+        self._last_gesture_hit = None
         if self._hand_landmarker is None or cv2 is None:
             return None
 
@@ -124,6 +137,7 @@ class VisionPipeline:
             return None
 
         lm = result.hand_landmarks[0]
+        self._last_hand_landmarks = [(float(p.x), float(p.y)) for p in lm]
         # Index finger: MCP (5) -> TIP (8), Wrist (0)
         mcp = lm[5]
         tip = lm[8]
@@ -144,6 +158,7 @@ class VisionPipeline:
         hit = intersect_ray_with_table_z0(origin, ray_dir)
         if hit is None:
             return None
+        self._last_gesture_hit = hit
 
         palm_xyz = (
             float(origin[0] + 0.05),
@@ -198,6 +213,38 @@ class VisionPipeline:
             error_px=(cx - target_x, cy - target_y),
             label="cv_obj",
         )
+
+    def draw_gesture_overlay(
+        self,
+        bgr_frame: np.ndarray,
+        gesture: Optional[PointingGestureResult] = None,
+    ) -> None:
+        """Draw detected hand skeleton, pointing arrow, and ray-hit status onto bgr_frame."""
+        if cv2 is None or not self._last_hand_landmarks:
+            return
+
+        h, w = bgr_frame.shape[:2]
+        pts = [(int(x * w), int(y * h)) for x, y in self._last_hand_landmarks]
+        hit = gesture.table_target_xyz if gesture is not None else self._last_gesture_hit
+        color = (0, 255, 0) if hit is not None else (0, 165, 255)
+
+        for a, b in _HAND_CONNECTIONS:
+            cv2.line(bgr_frame, pts[a], pts[b], (200, 200, 200), 1, cv2.LINE_AA)
+        for px, py in pts:
+            cv2.circle(bgr_frame, (px, py), 3, color, -1, cv2.LINE_AA)
+
+        # Highlight index finger pointing vector (MCP=5 -> TIP=8)
+        mcp_pt = pts[5]
+        tip_pt = pts[8]
+        ext_pt = (tip_pt[0] + (tip_pt[0] - mcp_pt[0]), tip_pt[1] + (tip_pt[1] - mcp_pt[1]))
+        cv2.arrowedLine(bgr_frame, mcp_pt, ext_pt, color, 2, cv2.LINE_AA, tipLength=0.25)
+
+        label = (
+            f"GESTURE: ({hit[0]:.2f}, {hit[1]:.2f})m"
+            if hit is not None
+            else "HAND: point down at table"
+        )
+        cv2.putText(bgr_frame, label, (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
     def close(self) -> None:
         if self._hand_landmarker is not None:
