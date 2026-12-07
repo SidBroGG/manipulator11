@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 try:
     import cv2  # type: ignore
@@ -40,6 +41,44 @@ class ObjectDetection:
     bbox: Tuple[int, int, int, int]
     error_px: Tuple[float, float]
     label: str = "object"
+
+
+def _dist3(a: Any, b: Any) -> float:
+    return math.sqrt(
+        (float(a.x) - float(b.x)) ** 2
+        + (float(a.y) - float(b.y)) ** 2
+        + (float(a.z) - float(b.z)) ** 2
+    )
+
+
+def _is_finger_extended(lm: Sequence[Any], mcp_idx: int, pip_idx: int, tip_idx: int) -> bool:
+    wrist = lm[0]
+    mcp = lm[mcp_idx]
+    pip = lm[pip_idx]
+    tip = lm[tip_idx]
+
+    if _dist3(wrist, tip) <= _dist3(wrist, pip) * 1.15:
+        return False
+
+    v1x, v1y, v1z = float(pip.x - mcp.x), float(pip.y - mcp.y), float(pip.z - mcp.z)
+    v2x, v2y, v2z = float(tip.x - pip.x), float(tip.y - pip.y), float(tip.z - pip.z)
+    n1 = math.sqrt(v1x * v1x + v1y * v1y + v1z * v1z)
+    n2 = math.sqrt(v2x * v2x + v2y * v2y + v2z * v2z)
+    if n1 < 1e-6 or n2 < 1e-6:
+        return False
+    cos_angle = (v1x * v2x + v1y * v2y + v1z * v2z) / (n1 * n2)
+    return cos_angle > 0.5
+
+
+def is_pointing_gesture(lm: Sequence[Any]) -> bool:
+    """Return True only when index finger is extended and middle/ring/pinky are curled."""
+    if len(lm) < 21:
+        return False
+    index_ext = _is_finger_extended(lm, 5, 6, 8)
+    middle_ext = _is_finger_extended(lm, 9, 10, 12)
+    ring_ext = _is_finger_extended(lm, 13, 14, 16)
+    pinky_ext = _is_finger_extended(lm, 17, 18, 20)
+    return index_ext and not (middle_ext or ring_ext or pinky_ext)
 
 
 def intersect_ray_with_table_z0(
@@ -116,10 +155,16 @@ class VisionPipeline:
         except Exception as exc:
             logger.info("YOLO unavailable (%s); using OpenCV contour detector.", exc)
 
+    @property
+    def hand_detected(self) -> bool:
+        """Return True if a hand was detected in the most recent frame."""
+        return self._last_hand_landmarks is not None
+
     def detect_pointing_gesture(
         self,
         bgr_frame: np.ndarray,
         camera_origin_xyz: Tuple[float, float, float] = (0.18, 0.0, 0.28),
+        base_deg: float = 0.0,
     ) -> Optional[PointingGestureResult]:
         """Detect pointing finger via MediaPipe Tasks HandLandmarker and intersect ray with Z=0."""
         self._last_hand_landmarks = None
@@ -138,15 +183,22 @@ class VisionPipeline:
 
         lm = result.hand_landmarks[0]
         self._last_hand_landmarks = [(float(p.x), float(p.y)) for p in lm]
+        if not is_pointing_gesture(lm):
+            return None
+
         # Index finger: MCP (5) -> TIP (8), Wrist (0)
         mcp = lm[5]
         tip = lm[8]
         wrist = lm[0]
 
-        # Project normalized image coordinates to an approximate camera-space 3D ray
+        # Project normalized image coordinates to an approximate camera-space 3D ray, rotated by base_deg
+        b = math.radians(base_deg)
+        cb, sb = math.cos(b), math.sin(b)
+        lx = -(tip.y - mcp.y)
+        ly = -(tip.x - mcp.x)
         ray_dir = np.array([
-            -(tip.y - mcp.y),
-            -(tip.x - mcp.x),
+            lx * cb - ly * sb,
+            lx * sb + ly * cb,
             -0.6 + (tip.z - mcp.z),
         ], dtype=float)
         norm = np.linalg.norm(ray_dir)
@@ -160,9 +212,11 @@ class VisionPipeline:
             return None
         self._last_gesture_hit = hit
 
+        local_dx = 0.05
+        local_dy = -(wrist.x - 0.5) * 0.3
         palm_xyz = (
-            float(origin[0] + 0.05),
-            float(origin[1] - (wrist.x - 0.5) * 0.3),
+            float(origin[0] + local_dx * cb - local_dy * sb),
+            float(origin[1] + local_dx * sb + local_dy * cb),
             0.18,
         )
         return PointingGestureResult(table_target_xyz=hit, palm_deliver_xyz=palm_xyz, confidence=0.9)

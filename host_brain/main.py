@@ -108,9 +108,24 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
 
             gesture = None
             detection = None
+            hand_detected = False
             if frame is not None:
                 if fsm.state == ArmState.LOOKOUT:
-                    gesture = vision.detect_pointing_gesture(frame)
+                    angles = telemetry.get("state", {}).get("angles", {})
+                    lookout_pose = config["poses"]["LOOKOUT"]
+                    base_deg = float(angles.get("base", fsm._current_joints.get("base", 0.0)))
+                    cam_origin = kin.forward_kinematics(
+                        base_deg,
+                        float(angles.get("shoulder", lookout_pose["shoulder"])),
+                        float(angles.get("elbow", lookout_pose["elbow"])),
+                        float(angles.get("wrist_pitch", lookout_pose["wrist_pitch"])),
+                    )
+                    gesture = vision.detect_pointing_gesture(
+                        frame,
+                        camera_origin_xyz=cam_origin,
+                        base_deg=base_deg,
+                    )
+                    hand_detected = vision.hand_detected
                 elif fsm.state in (ArmState.SLEW_SEARCH, ArmState.VISUAL_SERVO):
                     detection = vision.detect_target_object(frame)
 
@@ -120,9 +135,10 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                     palm_deliver_xyz=(0.18, -0.08, 0.18),
                     confidence=1.0,
                 )
+                hand_detected = True
                 mock_triggered = True
 
-            cmd = fsm.step(telemetry, gesture, detection)
+            cmd = fsm.step(telemetry, gesture, detection, hand_detected=hand_detected)
             if req_client.request(cmd) is None:
                 time.sleep(0.1)
                 continue

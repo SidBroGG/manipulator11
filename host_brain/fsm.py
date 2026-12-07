@@ -38,17 +38,35 @@ class ManipulatorFSM:
         self._current_joints: Dict[str, float] = dict(self.poses["LOOKOUT"])
         self._grasp_step = 0
 
+        stepper_cfg = config.get("stepper", {})
+        vis_cfg = config.get("vision", {})
+        min_base = float(stepper_cfg.get("min_angle_deg", -135.0))
+        max_base = float(stepper_cfg.get("max_angle_deg", 135.0))
+        self._scan_min_deg = max(min_base, float(vis_cfg.get("lookout_scan_min_deg", -60.0)))
+        self._scan_max_deg = min(max_base, float(vis_cfg.get("lookout_scan_max_deg", 60.0)))
+        self._scan_speed_deg_s = float(vis_cfg.get("lookout_scan_speed_deg_s", 25.0))
+        self._hand_hold_s = float(vis_cfg.get("lookout_hand_hold_s", 0.5))
+        self._scan_base_deg = float(self.poses["LOOKOUT"].get("base", 0.0))
+        self._scan_dir = 1.0
+        self._last_lookout_tick = time.monotonic()
+        self._last_hand_seen_at: Optional[float] = None
+
     def transition(self, new_state: ArmState) -> None:
         logger.info("FSM: %s -> %s", self.state.name, new_state.name)
         self.state = new_state
-        self._state_entered_at = time.monotonic()
+        now = time.monotonic()
+        self._state_entered_at = now
         self._grasp_step = 0
+        if new_state == ArmState.LOOKOUT:
+            self._last_lookout_tick = now
+            self._last_hand_seen_at = None
 
     def step(
         self,
         telemetry: Dict[str, Any],
         gesture: Optional[PointingGestureResult],
         detection: Optional[ObjectDetection],
+        hand_detected: bool = False,
     ) -> Dict[str, Any]:
         """Compute next command dict for RPi based on current state, telemetry, and vision."""
         raw_dist = telemetry.get("distance_mm")
@@ -62,7 +80,31 @@ class ManipulatorFSM:
                 self.target_table_xyz = gesture.table_target_xyz
                 self.deliver_palm_xyz = gesture.palm_deliver_xyz
                 self.transition(ArmState.SLEW_SEARCH)
-            return {"cmd": "move_pose", "pose": "LOOKOUT"}
+                return {"cmd": "set_joints", "joints": dict(self._current_joints)}
+
+            now = time.monotonic()
+            if hand_detected:
+                self._last_hand_seen_at = now
+            hand_active = hand_detected or (
+                self._last_hand_seen_at is not None
+                and (now - self._last_hand_seen_at) < self._hand_hold_s
+            )
+            dt = min(0.2, max(0.0, now - self._last_lookout_tick))
+            self._last_lookout_tick = now
+
+            if not hand_active and self._scan_max_deg > self._scan_min_deg:
+                self._scan_base_deg += self._scan_dir * self._scan_speed_deg_s * dt
+                if self._scan_base_deg >= self._scan_max_deg:
+                    self._scan_base_deg = self._scan_max_deg
+                    self._scan_dir = -1.0
+                elif self._scan_base_deg <= self._scan_min_deg:
+                    self._scan_base_deg = self._scan_min_deg
+                    self._scan_dir = 1.0
+
+            joints = dict(self.poses["LOOKOUT"])
+            joints["base"] = round(self._scan_base_deg, 2)
+            self._current_joints = joints
+            return {"cmd": "set_joints", "joints": dict(joints)}
 
         if self.state == ArmState.SLEW_SEARCH:
             tx, ty, _ = self.target_table_xyz or (0.20, 0.0, 0.0)
