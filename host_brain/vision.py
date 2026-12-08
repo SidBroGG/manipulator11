@@ -305,8 +305,18 @@ class VisionPipeline:
         )
         return PointingGestureResult(table_target_xyz=hit, palm_deliver_xyz=palm_xyz, confidence=0.9)
 
+    def _is_person_box(self, box: Any, names: Any) -> bool:
+        cls_attr = getattr(box, "cls", None)
+        if cls_attr is None or len(cls_attr) == 0:
+            return False
+        cls_val = cls_attr[0]
+        cls_id = int(cls_val.item()) if hasattr(cls_val, "item") else int(cls_val)
+        if isinstance(names, dict):
+            return str(names.get(cls_id, "")).strip().lower() == "person"
+        return cls_id == 0
+
     def detect_target_object(self, bgr_frame: np.ndarray) -> Optional[ObjectDetection]:
-        """Detect object using YOLO26n or OpenCV fallback and compute pixel error to laser spot."""
+        """Detect graspable object using YOLO26n (excluding 'person') or OpenCV fallback."""
         target_x = self.width / 2.0 + float(self.laser_offset_px[0])
         target_y = self.height / 2.0 + float(self.laser_offset_px[1])
 
@@ -318,16 +328,19 @@ class VisionPipeline:
                 classes=self._yolo_classes,
             )
             if results and results[0].boxes is not None and len(results[0].boxes) > 0:
-                box = results[0].boxes[0]
-                x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
-                cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-                return ObjectDetection(
-                    cx=cx,
-                    cy=cy,
-                    bbox=(x1, y1, x2, y2),
-                    error_px=(cx - target_x, cy - target_y),
-                    label="yolo_obj",
-                )
+                names = getattr(results[0], "names", None) or getattr(self._yolo, "names", None)
+                for box in results[0].boxes:
+                    if self._is_person_box(box, names):
+                        continue
+                    x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+                    cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
+                    return ObjectDetection(
+                        cx=cx,
+                        cy=cy,
+                        bbox=(x1, y1, x2, y2),
+                        error_px=(cx - target_x, cy - target_y),
+                        label="yolo_obj",
+                    )
             return None
 
         if cv2 is None:

@@ -208,6 +208,50 @@ def test_detect_person_selects_largest_yolo_person() -> None:
     assert det.error_px == (300.0 - 320.0, 170.0 - 240.0)
 
 
+def test_detect_target_object_excludes_person() -> None:
+    import numpy as np
+
+    cfg = _load_config()
+    vision = VisionPipeline(cfg, mock=True)
+
+    class _FakeTensor:
+        def __init__(self, coords: list[int]) -> None:
+            self._coords = coords
+
+        def tolist(self) -> list[int]:
+            return self._coords
+
+    class _FakeBox:
+        def __init__(self, coords: list[int], cls_id: int) -> None:
+            self.xyxy = [_FakeTensor(coords)]
+            self.cls = [cls_id]
+
+    class _FakeYOLO:
+        names = {0: "person", 41: "cup"}
+
+        def __init__(self, boxes: list[_FakeBox]) -> None:
+            self._boxes = boxes
+
+        def predict(self, *args, **kwargs):
+            return [SimpleNamespace(boxes=self._boxes, names=self.names)]
+
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+    # Only a person in frame -> must not be selected for grasping
+    vision._yolo = _FakeYOLO([_FakeBox([50, 50, 300, 400], cls_id=0)])
+    assert vision.detect_target_object(frame) is None
+
+    # Person + cup -> skips person and selects cup
+    vision._yolo = _FakeYOLO([
+        _FakeBox([50, 50, 300, 400], cls_id=0),
+        _FakeBox([320, 200, 380, 280], cls_id=41),
+    ])
+    det = vision.detect_target_object(frame)
+    assert det is not None
+    assert det.label == "yolo_obj"
+    assert det.bbox == (320, 200, 380, 280)
+
+
 def test_resolve_yolo_model_path_uses_models_dir(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     resolved_bare = VisionPipeline._resolve_yolo_model_path("yolo26n.pt")
