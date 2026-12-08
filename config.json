@@ -26,8 +26,8 @@
     "MICROSTEP": 1,
     "steps_per_rev": 200,
     "gear_ratio": 4.0,
-    "min_angle_deg": -135.0,
-    "max_angle_deg": 135.0,
+    "min_angle_deg": -90.0,
+    "max_angle_deg": 90.0,
     "max_speed_steps_s": 400.0,
     "accel_steps_s2": 800.0
   },
@@ -37,7 +37,7 @@
       "us_min": 1461,
       "us_max": 2450,
       "angle_min": 0.0,
-      "angle_max": 180.0,
+      "angle_max": 90.0,
       "inverted": false,
       "load_bearing": true
     },
@@ -46,7 +46,7 @@
       "us_min": 550,
       "us_max": 1461,
       "angle_min": 0.0,
-      "angle_max": 180.0,
+      "angle_max": 90.0,
       "inverted": true,
       "load_bearing": true
     },
@@ -55,7 +55,7 @@
       "us_min": 1383,
       "us_max": 2283,
       "angle_min": 0.0,
-      "angle_max": 180.0,
+      "angle_max": 90.0,
       "inverted": false,
       "load_bearing": true
     },
@@ -64,7 +64,7 @@
       "us_min": 1572,
       "us_max": 2500,
       "angle_min": 0.0,
-      "angle_max": 180.0,
+      "angle_max": 90.0,
       "inverted": false,
       "load_bearing": true
     },
@@ -98,9 +98,9 @@
     },
     "LOOKOUT": {
       "base": 0.0,
-      "shoulder": 72.8,
+      "shoulder": 36.4,
       "elbow": 0.0,
-      "wrist_pitch": 116.38,
+      "wrist_pitch": 58.19,
       "wrist_roll": 90.0,
       "gripper": 0.0
     }

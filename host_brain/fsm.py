@@ -53,7 +53,7 @@ class ManipulatorFSM:
         self._person_deadband_px = float(vis_cfg.get("lookout_person_deadband_px", 20.0))
         self._person_max_step_deg = float(vis_cfg.get("lookout_person_max_step_deg", 4.0))
 
-        self._lookout_default_pitch = float(self.poses["LOOKOUT"].get("wrist_pitch", 116.38))
+        self._lookout_default_pitch = float(self.poses["LOOKOUT"].get("wrist_pitch", 58.19))
         pitch_offset = float(vis_cfg.get("lookout_pitch_offset_deg", 25.0))
         servo_pitch_min = float(wrist_pitch_cfg.get("angle_min", 0.0))
         servo_pitch_max = float(wrist_pitch_cfg.get("angle_max", 180.0))
@@ -181,7 +181,7 @@ class ManipulatorFSM:
                 ex, ey = detection.error_px
                 # Proportional visual servoing gain
                 self._current_joints["base"] = self._current_joints.get("base", 0.0) - ex * 0.03
-                self._current_joints["wrist_pitch"] = self._current_joints.get("wrist_pitch", 120.0) + ey * 0.03
+                self._current_joints["wrist_pitch"] = self._current_joints.get("wrist_pitch", 58.19) + ey * 0.03
                 if abs(ex) < 12.0 and abs(ey) < 12.0:
                     self.transition(ArmState.LASER_GRASP)
             elif (time.monotonic() - self._state_entered_at) > 2.5:
@@ -204,7 +204,12 @@ class ManipulatorFSM:
                     self.transition(ArmState.LOOKOUT)
                     return {"cmd": "move_pose", "pose": "LOOKOUT"}
                 else:
-                    self._current_joints["shoulder"] = max(25.0, self._current_joints.get("shoulder", 70.0) - 2.0)
+                    shoulder_max = float(
+                        self.config.get("servos", {}).get("shoulder_a", {}).get("angle_max", 90.0)
+                    )
+                    self._current_joints["shoulder"] = min(
+                        shoulder_max, self._current_joints.get("shoulder", 45.0) + 2.0
+                    )
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}
             elif self._grasp_step == 1:
                 self._current_joints["gripper"] = 12.0  # Close gripper

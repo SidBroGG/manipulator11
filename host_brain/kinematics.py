@@ -44,10 +44,13 @@ class ManipulatorKinematics:
         elbow_deg: float,
         wrist_pitch_deg: float,
     ) -> Tuple[float, float, float]:
-        """Compute end-effector (x, y, z) in meters from joint angles in degrees."""
-        a1 = math.radians(shoulder_deg)
-        a2 = a1 - math.radians(180.0 - elbow_deg)
-        a3 = a2 + math.radians(wrist_pitch_deg - 90.0)
+        """Compute end-effector (x, y, z) in meters from joint angles in degrees.
+
+        Joint convention: 0 deg = vertical/straight (PARK), 90 deg = bent forward/down toward table.
+        """
+        a1 = math.radians(90.0 - shoulder_deg)
+        a2 = a1 - math.radians(elbow_deg)
+        a3 = a2 - math.radians(wrist_pitch_deg)
 
         r = self.L1 * math.cos(a1) + self.L2 * math.cos(a2) + self.L3 * math.cos(a3)
         z = self.H_base + self.L1 * math.sin(a1) + self.L2 * math.sin(a2) + self.L3 * math.sin(a3)
@@ -82,9 +85,9 @@ class ManipulatorKinematics:
                 f"allowed=[{min_reach:.3f}, {max_reach:.3f}]"
             )
 
-        cos_elbow = (self.L1**2 + self.L2**2 - d**2) / (2.0 * self.L1 * self.L2)
-        cos_elbow = max(-1.0, min(1.0, cos_elbow))
-        elbow_deg = math.degrees(math.acos(cos_elbow))
+        cos_interior = (self.L1**2 + self.L2**2 - d**2) / (2.0 * self.L1 * self.L2)
+        cos_interior = max(-1.0, min(1.0, cos_interior))
+        elbow_deg = 180.0 - math.degrees(math.acos(cos_interior))
 
         beta = math.atan2(z_w, r_w)
         cos_gamma = (self.L1**2 + d**2 - self.L2**2) / (2.0 * self.L1 * d)
@@ -93,9 +96,9 @@ class ManipulatorKinematics:
 
         # Elbow-up configuration
         a1 = beta + gamma
-        shoulder_deg = math.degrees(a1)
-        a2 = a1 - math.radians(180.0 - elbow_deg)
-        wrist_pitch_deg = math.degrees(a3 - a2) + 90.0
+        shoulder_deg = 90.0 - math.degrees(a1)
+        a2 = a1 - math.radians(elbow_deg)
+        wrist_pitch_deg = math.degrees(a2 - a3)
 
         self._validate_limits(base_deg, shoulder_deg, elbow_deg, wrist_pitch_deg, roll_deg)
         return KinematicsResult(
