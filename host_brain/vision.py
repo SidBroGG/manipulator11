@@ -114,7 +114,9 @@ class VisionPipeline:
 
         self._hand_landmarker = None
         self._yolo = None
+        self._face_cascade = None
         self._yolo_classes = vis_cfg.get("yolo_classes")
+        self._person_conf = float(vis_cfg.get("person_conf", 0.4))
         self._last_ts_ms = 0
         self._last_hand_landmarks: Optional[list[Tuple[float, float]]] = None
         self._last_gesture_hit: Optional[Tuple[float, float, float]] = None
@@ -123,6 +125,8 @@ class VisionPipeline:
         if not mock:
             self._init_mediapipe(vis_cfg.get("hand_landmarker_model", "models/hand_landmarker.task"))
             self._init_yolo(vis_cfg.get("yolo_model", "yolo26n.pt"))
+            if self._yolo is None:
+                self._init_face_cascade()
 
     def _init_mediapipe(self, model_path: str) -> None:
         if not Path(model_path).exists():
@@ -155,6 +159,19 @@ class VisionPipeline:
             logger.info("Loaded Ultralytics model %s.", model_name)
         except Exception as exc:
             logger.info("YOLO unavailable (%s); using OpenCV contour detector.", exc)
+
+    def _init_face_cascade(self) -> None:
+        if cv2 is None or not hasattr(cv2, "data"):
+            return
+        try:
+            cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+            if cascade_path.exists():
+                cascade = cv2.CascadeClassifier(str(cascade_path))
+                if not cascade.empty():
+                    self._face_cascade = cascade
+                    logger.info("Initialized OpenCV Haar face cascade fallback for LOOKOUT.")
+        except Exception as exc:
+            logger.debug("Face cascade unavailable: %s", exc)
 
     @property
     def hand_detected(self) -> bool:
@@ -272,6 +289,80 @@ class VisionPipeline:
             bbox=(x, y, x + w, y + h),
             error_px=(cx - target_x, cy - target_y),
             label="cv_obj",
+        )
+
+    def detect_person(self, bgr_frame: np.ndarray) -> Optional[ObjectDetection]:
+        """Detect the most prominent person in the frame and return pixel error to frame center."""
+        frame_h, frame_w = bgr_frame.shape[:2]
+        target_x = frame_w / 2.0
+        target_y = frame_h / 2.0
+
+        if self._yolo is not None:
+            results = self._yolo.predict(
+                bgr_frame,
+                verbose=False,
+                conf=self._person_conf,
+                classes=[0],
+            )
+            if results and results[0].boxes is not None and len(results[0].boxes) > 0:
+                best_box = None
+                best_area = -1.0
+                for box in results[0].boxes:
+                    x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+                    area = max(0, x2 - x1) * max(0, y2 - y1)
+                    if area > best_area:
+                        best_area = float(area)
+                        best_box = (x1, y1, x2, y2)
+                if best_box is not None and best_area > 0:
+                    x1, y1, x2, y2 = best_box
+                    cx = (x1 + x2) / 2.0
+                    # Aim at upper torso / head level so both person and pointing hand stay in view
+                    cy = y1 + (y2 - y1) * 0.35
+                    return ObjectDetection(
+                        cx=cx,
+                        cy=cy,
+                        bbox=(x1, y1, x2, y2),
+                        error_px=(cx - target_x, cy - target_y),
+                        label="person",
+                    )
+
+        if self._face_cascade is not None and cv2 is not None:
+            gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+            faces = self._face_cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(40, 40))
+            if len(faces) > 0:
+                x, y, w, h = max(faces, key=lambda f: int(f[2]) * int(f[3]))
+                cx = x + w / 2.0
+                cy = y + h / 2.0
+                return ObjectDetection(
+                    cx=cx,
+                    cy=cy,
+                    bbox=(int(x), int(y), int(x + w), int(y + h)),
+                    error_px=(cx - target_x, cy - target_y),
+                    label="person",
+                )
+
+        return None
+
+    def draw_person_overlay(
+        self,
+        bgr_frame: np.ndarray,
+        person: Optional[ObjectDetection],
+    ) -> None:
+        """Draw detected person bounding box and focus point onto bgr_frame."""
+        if cv2 is None or person is None:
+            return
+        x1, y1, x2, y2 = person.bbox
+        color = (255, 200, 0)
+        cv2.rectangle(bgr_frame, (x1, y1), (x2, y2), color, 2)
+        cv2.circle(bgr_frame, (int(person.cx), int(person.cy)), 5, color, -1, cv2.LINE_AA)
+        cv2.putText(
+            bgr_frame,
+            "PERSON LOCK",
+            (x1, max(20, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            color,
+            2,
         )
 
     def draw_gesture_overlay(

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 from host_brain.fsm import ArmState, ManipulatorFSM
 from host_brain.kinematics import ManipulatorKinematics
-from host_brain.vision import PointingGestureResult, is_pointing_gesture
+from host_brain.vision import ObjectDetection, PointingGestureResult, VisionPipeline, is_pointing_gesture
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
 
@@ -121,3 +121,88 @@ def test_is_pointing_gesture_rejects_non_pointing_hands() -> None:
     assert is_pointing_gesture(_make_hand_landmarks({"index", "middle", "ring", "pinky"})) is False
     assert is_pointing_gesture(_make_hand_landmarks({"index", "middle"})) is False
     assert is_pointing_gesture(_make_hand_landmarks(set())) is False
+
+
+def test_lookout_tracks_and_holds_person() -> None:
+    cfg = _load_config()
+    kin = ManipulatorKinematics(cfg)
+    fsm = ManipulatorFSM(cfg, kin)
+    assert fsm.state == ArmState.LOOKOUT
+
+    initial_base = float(cfg["poses"]["LOOKOUT"]["base"])
+    initial_pitch = float(cfg["poses"]["LOOKOUT"]["wrist_pitch"])
+
+    # Person is to the right (+100px) and below (+80px) frame center -> base decreases, wrist_pitch increases
+    person_right_low = ObjectDetection(
+        cx=420.0,
+        cy=320.0,
+        bbox=(360, 200, 480, 440),
+        error_px=(100.0, 80.0),
+        label="person",
+    )
+    cmd = fsm.step({"distance_mm": 200.0}, None, None, person_detection=person_right_low)
+    assert fsm.state == ArmState.LOOKOUT
+    tracked_base = cmd["joints"]["base"]
+    tracked_pitch = cmd["joints"]["wrist_pitch"]
+    assert tracked_base < initial_base
+    assert tracked_pitch > initial_pitch
+
+    # Inside deadband: position should hold steady (no jitter, no scanning)
+    person_centered = ObjectDetection(
+        cx=328.0,
+        cy=234.0,
+        bbox=(260, 120, 396, 420),
+        error_px=(8.0, -6.0),
+        label="person",
+    )
+    fsm._last_lookout_tick -= 0.1
+    cmd_hold = fsm.step({"distance_mm": 200.0}, None, None, person_detection=person_centered)
+    assert cmd_hold["joints"]["base"] == tracked_base
+    assert cmd_hold["joints"]["wrist_pitch"] == tracked_pitch
+
+    # Brief loss (< lookout_person_hold_s): still holds position
+    fsm._last_lookout_tick -= 0.1
+    cmd_brief_loss = fsm.step({"distance_mm": 200.0}, None, None, person_detection=None)
+    assert cmd_brief_loss["joints"]["base"] == tracked_base
+
+    # Prolonged loss (> lookout_person_hold_s): resumes scanning and returns pitch toward LOOKOUT
+    fsm._last_person_seen_at -= fsm._person_hold_s + 0.5
+    fsm._last_lookout_tick -= 0.1
+    cmd_resume = fsm.step({"distance_mm": 200.0}, None, None, person_detection=None)
+    assert cmd_resume["joints"]["base"] != tracked_base
+    assert cmd_resume["joints"]["wrist_pitch"] < tracked_pitch
+
+
+def test_detect_person_selects_largest_yolo_person() -> None:
+    import numpy as np
+
+    cfg = _load_config()
+    vision = VisionPipeline(cfg, mock=True)
+
+    class _FakeTensor:
+        def __init__(self, coords: list[int]) -> None:
+            self._coords = coords
+
+        def tolist(self) -> list[int]:
+            return self._coords
+
+    class _FakeBox:
+        def __init__(self, coords: list[int]) -> None:
+            self.xyxy = [_FakeTensor(coords)]
+
+    class _FakeYOLO:
+        def predict(self, *args, **kwargs):
+            # Two people: small (area=2500) and large (area=40000)
+            boxes = [_FakeBox([10, 10, 60, 60]), _FakeBox([200, 100, 400, 300])]
+            return [SimpleNamespace(boxes=boxes)]
+
+    vision._yolo = _FakeYOLO()
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    det = vision.detect_person(frame)
+
+    assert det is not None
+    assert det.label == "person"
+    assert det.bbox == (200, 100, 400, 300)
+    assert det.cx == 300.0
+    assert det.cy == 170.0
+    assert det.error_px == (300.0 - 320.0, 170.0 - 240.0)

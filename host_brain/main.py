@@ -108,6 +108,7 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
 
             gesture = None
             detection = None
+            person_detection = None
             hand_detected = False
             if frame is not None:
                 if fsm.state == ArmState.LOOKOUT:
@@ -120,6 +121,7 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                         float(angles.get("elbow", lookout_pose["elbow"])),
                         float(angles.get("wrist_pitch", lookout_pose["wrist_pitch"])),
                     )
+                    person_detection = vision.detect_person(frame)
                     gesture = vision.detect_pointing_gesture(
                         frame,
                         camera_origin_xyz=cam_origin,
@@ -138,13 +140,21 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                 hand_detected = True
                 mock_triggered = True
 
-            cmd = fsm.step(telemetry, gesture, detection, hand_detected=hand_detected)
+            cmd = fsm.step(
+                telemetry,
+                gesture,
+                detection,
+                hand_detected=hand_detected,
+                person_detection=person_detection,
+            )
             if req_client.request(cmd) is None:
                 time.sleep(0.1)
                 continue
 
             if not no_gui and frame is not None:
                 cv2.putText(frame, f"STATE: {fsm.state.name}", (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+                if person_detection is not None:
+                    vision.draw_person_overlay(frame, person_detection)
                 if fsm.state == ArmState.LOOKOUT or gesture is not None:
                     vision.draw_gesture_overlay(frame, gesture)
                 if detection is not None:

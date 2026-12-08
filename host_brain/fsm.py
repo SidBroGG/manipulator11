@@ -40,16 +40,32 @@ class ManipulatorFSM:
 
         stepper_cfg = config.get("stepper", {})
         vis_cfg = config.get("vision", {})
-        min_base = float(stepper_cfg.get("min_angle_deg", -135.0))
-        max_base = float(stepper_cfg.get("max_angle_deg", 135.0))
-        self._scan_min_deg = max(min_base, float(vis_cfg.get("lookout_scan_min_deg", -60.0)))
-        self._scan_max_deg = min(max_base, float(vis_cfg.get("lookout_scan_max_deg", 60.0)))
+        wrist_pitch_cfg = config.get("servos", {}).get("wrist_pitch", {})
+        self._min_base_deg = float(stepper_cfg.get("min_angle_deg", -135.0))
+        self._max_base_deg = float(stepper_cfg.get("max_angle_deg", 135.0))
+        self._scan_min_deg = max(self._min_base_deg, float(vis_cfg.get("lookout_scan_min_deg", -60.0)))
+        self._scan_max_deg = min(self._max_base_deg, float(vis_cfg.get("lookout_scan_max_deg", 60.0)))
         self._scan_speed_deg_s = float(vis_cfg.get("lookout_scan_speed_deg_s", 25.0))
         self._hand_hold_s = float(vis_cfg.get("lookout_hand_hold_s", 0.5))
+        self._person_hold_s = float(vis_cfg.get("lookout_person_hold_s", 1.5))
+        self._person_kp_base = float(vis_cfg.get("lookout_person_kp_base", 0.025))
+        self._person_kp_pitch = float(vis_cfg.get("lookout_person_kp_pitch", 0.02))
+        self._person_deadband_px = float(vis_cfg.get("lookout_person_deadband_px", 20.0))
+        self._person_max_step_deg = float(vis_cfg.get("lookout_person_max_step_deg", 4.0))
+
+        self._lookout_default_pitch = float(self.poses["LOOKOUT"].get("wrist_pitch", 116.38))
+        pitch_offset = float(vis_cfg.get("lookout_pitch_offset_deg", 25.0))
+        servo_pitch_min = float(wrist_pitch_cfg.get("angle_min", 0.0))
+        servo_pitch_max = float(wrist_pitch_cfg.get("angle_max", 180.0))
+        self._pitch_min_deg = max(servo_pitch_min, self._lookout_default_pitch - pitch_offset)
+        self._pitch_max_deg = min(servo_pitch_max, self._lookout_default_pitch + pitch_offset)
+
         self._scan_base_deg = float(self.poses["LOOKOUT"].get("base", 0.0))
+        self._lookout_pitch_deg = self._lookout_default_pitch
         self._scan_dir = 1.0
         self._last_lookout_tick = time.monotonic()
         self._last_hand_seen_at: Optional[float] = None
+        self._last_person_seen_at: Optional[float] = None
 
     def transition(self, new_state: ArmState) -> None:
         logger.info("FSM: %s -> %s", self.state.name, new_state.name)
@@ -60,6 +76,8 @@ class ManipulatorFSM:
         if new_state == ArmState.LOOKOUT:
             self._last_lookout_tick = now
             self._last_hand_seen_at = None
+            self._last_person_seen_at = None
+            self._lookout_pitch_deg = self._lookout_default_pitch
 
     def step(
         self,
@@ -67,6 +85,7 @@ class ManipulatorFSM:
         gesture: Optional[PointingGestureResult],
         detection: Optional[ObjectDetection],
         hand_detected: bool = False,
+        person_detection: Optional[ObjectDetection] = None,
     ) -> Dict[str, Any]:
         """Compute next command dict for RPi based on current state, telemetry, and vision."""
         raw_dist = telemetry.get("distance_mm")
@@ -85,24 +104,60 @@ class ManipulatorFSM:
             now = time.monotonic()
             if hand_detected:
                 self._last_hand_seen_at = now
+            if person_detection is not None:
+                self._last_person_seen_at = now
+
             hand_active = hand_detected or (
                 self._last_hand_seen_at is not None
                 and (now - self._last_hand_seen_at) < self._hand_hold_s
             )
+            person_active = person_detection is not None or (
+                self._last_person_seen_at is not None
+                and (now - self._last_person_seen_at) < self._person_hold_s
+            )
             dt = min(0.2, max(0.0, now - self._last_lookout_tick))
             self._last_lookout_tick = now
 
-            if not hand_active and self._scan_max_deg > self._scan_min_deg:
-                self._scan_base_deg += self._scan_dir * self._scan_speed_deg_s * dt
-                if self._scan_base_deg >= self._scan_max_deg:
-                    self._scan_base_deg = self._scan_max_deg
-                    self._scan_dir = -1.0
-                elif self._scan_base_deg <= self._scan_min_deg:
-                    self._scan_base_deg = self._scan_min_deg
-                    self._scan_dir = 1.0
+            if person_detection is not None:
+                ex, ey = person_detection.error_px
+                if abs(ex) > self._person_deadband_px:
+                    delta_base = max(
+                        -self._person_max_step_deg,
+                        min(self._person_max_step_deg, -ex * self._person_kp_base),
+                    )
+                    self._scan_base_deg = max(
+                        self._min_base_deg,
+                        min(self._max_base_deg, self._scan_base_deg + delta_base),
+                    )
+                if abs(ey) > self._person_deadband_px:
+                    delta_pitch = max(
+                        -self._person_max_step_deg,
+                        min(self._person_max_step_deg, ey * self._person_kp_pitch),
+                    )
+                    self._lookout_pitch_deg = max(
+                        self._pitch_min_deg,
+                        min(self._pitch_max_deg, self._lookout_pitch_deg + delta_pitch),
+                    )
+            elif not hand_active and not person_active:
+                if self._scan_max_deg > self._scan_min_deg:
+                    self._scan_base_deg += self._scan_dir * self._scan_speed_deg_s * dt
+                    if self._scan_base_deg >= self._scan_max_deg:
+                        self._scan_base_deg = self._scan_max_deg
+                        self._scan_dir = -1.0
+                    elif self._scan_base_deg <= self._scan_min_deg:
+                        self._scan_base_deg = self._scan_min_deg
+                        self._scan_dir = 1.0
+                # Smoothly return wrist_pitch to nominal LOOKOUT angle while scanning
+                pitch_diff = self._lookout_default_pitch - self._lookout_pitch_deg
+                max_return = 15.0 * dt
+                if abs(pitch_diff) <= max_return:
+                    self._lookout_pitch_deg = self._lookout_default_pitch
+                else:
+                    self._lookout_pitch_deg += max_return if pitch_diff > 0 else -max_return
 
             joints = dict(self.poses["LOOKOUT"])
             joints["base"] = round(self._scan_base_deg, 2)
+            joints["wrist_pitch"] = round(self._lookout_pitch_deg, 2)
             self._current_joints = joints
             return {"cmd": "set_joints", "joints": dict(joints)}
 
