@@ -43,6 +43,3 @@ dist/
 # OS files
 .DS_Store
 Thumbs.db
-
-# Local configuration
-config.json

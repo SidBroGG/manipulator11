@@ -1,0 +1,128 @@
+{
+  "geometry": {
+    "H_base_m": 0.085,
+    "L1_m": 0.145,
+    "L2_m": 0.14,
+    "L3_m": 0.115
+  },
+  "network": {
+    "rpi_host": "192.168.50.64",
+    "cmd_port": 5555,
+    "video_port": 5556,
+    "video_width": 640,
+    "video_height": 480,
+    "video_fps": 20,
+    "jpeg_quality": 80
+  },
+  "safety": {
+    "watchdog_timeout_s": 3,
+    "control_hz": 50,
+    "max_servo_speed_deg_s": 60.0,
+    "park_tolerance_deg": 1.5
+  },
+  "stepper": {
+    "gpio_step": 17,
+    "gpio_dir": 27,
+    "MICROSTEP": 1,
+    "steps_per_rev": 200,
+    "gear_ratio": 4.0,
+    "min_angle_deg": -135.0,
+    "max_angle_deg": 135.0,
+    "max_speed_steps_s": 400.0,
+    "accel_steps_s2": 800.0
+  },
+  "servos": {
+    "shoulder_a": {
+      "gpio": 26,
+      "us_min": 1461,
+      "us_max": 2450,
+      "angle_min": 0.0,
+      "angle_max": 180.0,
+      "inverted": false,
+      "load_bearing": true
+    },
+    "shoulder_b": {
+      "gpio": 19,
+      "us_min": 550,
+      "us_max": 1461,
+      "angle_min": 0.0,
+      "angle_max": 180.0,
+      "inverted": true,
+      "load_bearing": true
+    },
+    "elbow": {
+      "gpio": 13,
+      "us_min": 1383,
+      "us_max": 2283,
+      "angle_min": 0.0,
+      "angle_max": 180.0,
+      "inverted": false,
+      "load_bearing": true
+    },
+    "wrist_pitch": {
+      "gpio": 6,
+      "us_min": 1572,
+      "us_max": 2500,
+      "angle_min": 0.0,
+      "angle_max": 180.0,
+      "inverted": false,
+      "load_bearing": true
+    },
+    "wrist_roll": {
+      "gpio": 5,
+      "us_min": 500,
+      "us_max": 2500,
+      "angle_min": 0.0,
+      "angle_max": 180.0,
+      "inverted": false,
+      "load_bearing": false
+    },
+    "gripper": {
+      "gpio": 22,
+      "us_min": 606,
+      "us_max": 1750,
+      "angle_min": 0.0,
+      "angle_max": 90.0,
+      "inverted": false,
+      "load_bearing": false
+    }
+  },
+  "poses": {
+    "PARK": {
+      "base": 0.0,
+      "shoulder": 0.0,
+      "elbow": 0.0,
+      "wrist_pitch": 0.0,
+      "wrist_roll": 90.0,
+      "gripper": 0.0
+    },
+    "LOOKOUT": {
+      "base": 0.0,
+      "shoulder": 72.8,
+      "elbow": 0.0,
+      "wrist_pitch": 116.38,
+      "wrist_roll": 90.0,
+      "gripper": 0.0
+    }
+  },
+  "sensors": {
+    "vl53l0x_timing_budget_us": 20000,
+    "vl53l0x_median_window": 5,
+    "laser_offset_px": [
+      0,
+      12
+    ],
+    "laser_offset_m": [
+      0.0,
+      0.0,
+      -0.015
+    ],
+    "grasp_distance_mm": 65.0
+  },
+  "vision": {
+    "hand_landmarker_model": "models/hand_landmarker.task",
+    "yolo_model": "yolo26n.pt",
+    "camera_hfov_deg": 54.0,
+    "camera_vfov_deg": 41.0
+  }
+}
