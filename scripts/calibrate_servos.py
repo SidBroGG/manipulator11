@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import math
 import signal
@@ -14,147 +13,19 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from common import load_config  # noqa: E402
 from rpi_client.actuators import MockPigpio, angle_to_pulsewidth, pulsewidth_to_angle  # noqa: E402
 
 MIN_US = 500
 MAX_US = 2500
 DEFAULT_SPEED_US_S = 400.0
 
-DEFAULT_CONFIG: Dict[str, Any] = {
-    "geometry": {
-        "H_base_m": 0.085,
-        "L1_m": 0.145,
-        "L2_m": 0.140,
-        "L3_m": 0.115,
-    },
-    "network": {
-        "rpi_host": "192.168.50.64",
-        "cmd_port": 5555,
-        "video_port": 5556,
-        "video_width": 640,
-        "video_height": 480,
-        "video_fps": 30,
-        "jpeg_quality": 80,
-    },
-    "safety": {
-        "watchdog_timeout_s": 1.5,
-        "control_hz": 50,
-        "max_servo_speed_deg_s": 60.0,
-        "park_tolerance_deg": 1.5,
-    },
-    "stepper": {
-        "gpio_step": 17,
-        "gpio_dir": 27,
-        "MICROSTEP": 1,
-        "steps_per_rev": 200,
-        "gear_ratio": 4.0,
-        "min_angle_deg": -135.0,
-        "max_angle_deg": 135.0,
-        "max_speed_steps_s": 400.0,
-        "accel_steps_s2": 800.0,
-    },
-    "servos": {
-        "shoulder_a": {
-            "gpio": 26,
-            "us_min": 550,
-            "us_max": 2450,
-            "angle_min": 0.0,
-            "angle_max": 180.0,
-            "inverted": False,
-            "load_bearing": True,
-        },
-        "shoulder_b": {
-            "gpio": 19,
-            "us_min": 560,
-            "us_max": 2440,
-            "angle_min": 0.0,
-            "angle_max": 180.0,
-            "inverted": True,
-            "load_bearing": True,
-        },
-        "elbow": {
-            "gpio": 13,
-            "us_min": 550,
-            "us_max": 2450,
-            "angle_min": 0.0,
-            "angle_max": 180.0,
-            "inverted": False,
-            "load_bearing": True,
-        },
-        "wrist_pitch": {
-            "gpio": 6,
-            "us_min": 550,
-            "us_max": 2450,
-            "angle_min": 0.0,
-            "angle_max": 180.0,
-            "inverted": False,
-            "load_bearing": True,
-        },
-        "wrist_roll": {
-            "gpio": 5,
-            "us_min": 500,
-            "us_max": 2500,
-            "angle_min": 0.0,
-            "angle_max": 180.0,
-            "inverted": False,
-            "load_bearing": False,
-        },
-        "gripper": {
-            "gpio": 22,
-            "us_min": 700,
-            "us_max": 2100,
-            "angle_min": 0.0,
-            "angle_max": 90.0,
-            "inverted": False,
-            "load_bearing": False,
-        },
-    },
-    "poses": {
-        "PARK": {
-            "base": 0.0,
-            "shoulder": 20.0,
-            "elbow": 150.0,
-            "wrist_pitch": 130.0,
-            "wrist_roll": 90.0,
-            "gripper": 10.0,
-        },
-        "LOOKOUT": {
-            "base": 0.0,
-            "shoulder": 75.0,
-            "elbow": 105.0,
-            "wrist_pitch": 120.0,
-            "wrist_roll": 90.0,
-            "gripper": 75.0,
-        },
-    },
-    "sensors": {
-        "vl53l0x_timing_budget_us": 20000,
-        "vl53l0x_median_window": 5,
-        "laser_offset_px": [0, 12],
-        "laser_offset_m": [0.0, 0.0, -0.015],
-        "grasp_distance_mm": 65.0,
-    },
-    "vision": {
-        "hand_landmarker_model": "models/hand_landmarker.task",
-        "yolo_model": "models/yolo26n.pt",
-        "camera_hfov_deg": 54.0,
-        "camera_vfov_deg": 41.0,
-    },
-}
-
 
 def load_or_create_config(path: Path) -> Dict[str, Any]:
-    """Load config from path, or create and return a default config if missing."""
+    """Load config from path; raise FileNotFoundError if missing."""
     if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        config = copy.deepcopy(DEFAULT_CONFIG)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(config, f, indent=2)
-            f.write("\n")
-        print(f"Config not found at {path}; created default config.")
-        return config
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        raise FileNotFoundError(f"Config file not found: {path}")
+    return load_config(path)
 
 
 def clamp_us(value: int) -> int:

@@ -8,7 +8,6 @@ from unittest.mock import patch
 
 from rpi_client.actuators import MockPigpio, angle_to_pulsewidth, pulsewidth_to_angle
 from scripts.calibrate_servos import (
-    DEFAULT_CONFIG,
     _build_servo_targets,
     calibrate,
     park_targets_us,
@@ -164,30 +163,14 @@ class TestCalibrateServos(unittest.TestCase):
             self.assertEqual(saved["servos"]["shoulder_b"]["us_max"], park_us["shoulder_b"] - 100)
             self.assertEqual(saved["servos"]["shoulder_b"]["us_min"], park_us["shoulder_b"] - 600)
 
-    def test_calibrate_creates_default_config_when_missing(self) -> None:
+    def test_calibrate_raises_when_config_missing(self) -> None:
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmpdir:
             missing_cfg = Path(tmpdir) / "nested" / "config.json"
             self.assertFalse(missing_cfg.exists())
-
-            commands = iter(["+50", "set_min", "save", "quit"])
-            mock_pi = RecordingMockPigpio()
-
-            with (
-                patch("scripts.calibrate_servos.MockPigpio", return_value=mock_pi),
-                patch("builtins.input", side_effect=lambda _prompt="": next(commands)),
-                patch("sys.stdout", new_callable=io.StringIO),
-            ):
+            with self.assertRaises(FileNotFoundError):
                 calibrate(str(missing_cfg), mock=True, speed_us_s=400.0)
-
-            self.assertTrue(missing_cfg.exists())
-            saved = json.loads(missing_cfg.read_text(encoding="utf-8"))
-            self.assertEqual(set(saved.keys()), set(DEFAULT_CONFIG.keys()))
-            park_us = park_targets_us(DEFAULT_CONFIG["servos"], DEFAULT_CONFIG["poses"]["PARK"])
-            self.assertEqual(saved["servos"]["shoulder_a"]["us_min"], park_us["shoulder_a"] + 50)
-            # Ensure DEFAULT_CONFIG was not mutated
-            self.assertEqual(DEFAULT_CONFIG["servos"]["shoulder_a"]["us_min"], 550)
 
     def test_set_park_updates_park_pose_and_persists_on_save(self) -> None:
         import tempfile

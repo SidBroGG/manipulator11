@@ -20,9 +20,9 @@ class TestKinematics(unittest.TestCase):
 
     def test_ik_fk_round_trip(self) -> None:
         targets = [
-            (0.24, 0.0, 0.05, -75.0),
+            (0.26, 0.0, 0.06, -75.0),
             (0.22, 0.06, 0.10, -60.0),
-            (0.22, -0.08, 0.14, -45.0),
+            (0.24, -0.08, 0.14, -45.0),
         ]
         for tx, ty, tz, pitch in targets:
             sol = self.kin.inverse_kinematics(tx, ty, tz, pitch_deg=pitch)

@@ -44,12 +44,15 @@ class Rangefinder:
         self._mock_distance_mm = float(distance_mm)
 
     def read_mm(self) -> float:
-        """Read raw distance in mm and return median-filtered value."""
+        """Read raw distance in mm and return median-filtered value, discarding >= 8000mm outliers."""
         if self.mock or self._sensor is None:
             raw = self._mock_distance_mm
         else:
             raw = float(self._sensor.range)
-        self._window.append(raw)
+        if raw < 8000.0:
+            self._window.append(raw)
+        if not self._window:
+            return float(raw)
         return float(statistics.median(self._window))
 
     def close(self) -> None:
@@ -146,7 +149,7 @@ class CameraStreamer:
                         self._picam2.start_recording(encoder, FileOutput(self._stream_output), quality=quality)
                     except Exception as enc_exc:
                         logger.warning("MJPEGEncoder unavailable (%s); falling back to JpegEncoder", enc_exc)
-                        encoder = JpegEncoder(num_threads=4)
+                        encoder = JpegEncoder(num_threads=1)
                         self._picam2.start_recording(encoder, FileOutput(self._stream_output), quality=quality)
                 else:
                     video_cfg = self._picam2.create_video_configuration(

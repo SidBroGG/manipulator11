@@ -26,18 +26,33 @@ class TestActuators(unittest.TestCase):
         # At 0 deg, A is us_min, B (inverted) is us_max
         self.assertEqual(angle_to_pulsewidth(0.0, cfg_a), cfg_a["us_min"])
         self.assertEqual(angle_to_pulsewidth(0.0, cfg_b), cfg_b["us_max"])
-        # At 180 deg, A is us_max, B is us_min
-        self.assertEqual(angle_to_pulsewidth(180.0, cfg_a), cfg_a["us_max"])
-        self.assertEqual(angle_to_pulsewidth(180.0, cfg_b), cfg_b["us_min"])
+        # At angle_max, A is us_max, B is us_min
+        self.assertEqual(angle_to_pulsewidth(cfg_a["angle_max"], cfg_a), cfg_a["us_max"])
+        self.assertEqual(angle_to_pulsewidth(cfg_b["angle_max"], cfg_b), cfg_b["us_min"])
 
     def test_angle_to_steps_microstep_1_and_soft_limits(self) -> None:
         scfg = self.config["stepper"]
         self.assertEqual(scfg["MICROSTEP"], 1)
         # 200 steps/rev * 1 microstep * 4.0 gear_ratio = 800 steps/rev -> 90 deg = 200 steps
         self.assertEqual(angle_to_steps(90.0, scfg), 200)
-        # Clamped to max_angle_deg (135 deg -> 300 steps)
-        self.assertEqual(angle_to_steps(999.0, scfg), 300)
-        self.assertEqual(angle_to_steps(-999.0, scfg), -300)
+        # Clamped to max_angle_deg / min_angle_deg from config.json ([-90, 90] -> +/-200 steps)
+        expected_max = angle_to_steps(scfg["max_angle_deg"], scfg)
+        expected_min = angle_to_steps(scfg["min_angle_deg"], scfg)
+        self.assertEqual(angle_to_steps(999.0, scfg), expected_max)
+        self.assertEqual(angle_to_steps(-999.0, scfg), expected_min)
+
+    def test_fractional_step_accumulator_reaches_single_step_without_overshoot(self) -> None:
+        mock_pi = MockPigpio()
+        ctrl = ActuatorController(
+            self.config, mock=True, pi_factory=lambda: mock_pi, register_signals=False
+        )
+        # 1 step = 0.45 deg at MICROSTEP=1, gear_ratio=4.0
+        ctrl.set_targets({"base": 0.45}, from_host=True)
+        for _ in range(10):
+            ctrl.step_tick(0.02)
+        self.assertEqual(ctrl._current_steps, 1)
+        self.assertEqual(mock_pi.step_pulses, 1)
+        ctrl.safe_park_and_shutdown(timeout_s=1.0)
 
     def test_active_pwm_on_start_and_safe_park_on_shutdown(self) -> None:
         mock_pi = MockPigpio()

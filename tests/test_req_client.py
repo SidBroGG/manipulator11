@@ -4,7 +4,7 @@ import threading
 
 import zmq
 
-from host_brain.main import _ReqClient
+from common import ResilientReqClient
 
 
 def test_req_client_recovers_after_timeout() -> None:
@@ -13,7 +13,7 @@ def test_req_client_recovers_after_timeout() -> None:
     rep.RCVTIMEO = 1000
     port = rep.bind_to_random_port("tcp://127.0.0.1")
 
-    client = _ReqClient(ctx, "127.0.0.1", port, timeout_ms=100)
+    client = ResilientReqClient(ctx, "127.0.0.1", port, timeout_ms=100)
     try:
         # 1. Server does not reply -> should return None instead of raising zmq.Again
         assert client.request({"cmd": "get_telemetry"}) is None

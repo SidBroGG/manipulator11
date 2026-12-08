@@ -219,3 +219,54 @@ def test_resolve_yolo_model_path_uses_models_dir(tmp_path, monkeypatch) -> None:
     resolved_explicit = VisionPipeline._resolve_yolo_model_path("models/custom.pt")
     assert resolved_explicit.replace("\\", "/") == "models/custom.pt"
 
+
+def test_visual_servo_timeout_returns_to_lookout() -> None:
+    cfg = _load_config()
+    kin = ManipulatorKinematics(cfg)
+    fsm = ManipulatorFSM(cfg, kin)
+    fsm.transition(ArmState.VISUAL_SERVO)
+
+    fsm._last_detection_at -= 3.0
+    cmd = fsm.step({"distance_mm": 200.0}, None, None)
+    assert cmd == {"cmd": "move_pose", "pose": "LOOKOUT"}
+    assert fsm.state == ArmState.LOOKOUT
+
+
+def test_deliver_synchronizes_on_telemetry_angles() -> None:
+    cfg = _load_config()
+    kin = ManipulatorKinematics(cfg)
+    fsm = ManipulatorFSM(cfg, kin)
+    fsm.deliver_palm_xyz = (0.18, -0.08, 0.18)
+    fsm.transition(ArmState.DELIVER)
+
+    # Not yet at target angles -> stays in deliver_step 0 with closed gripper
+    cmd1 = fsm.step({"state": {"angles": {"base": 0.0, "shoulder": 0.0, "elbow": 0.0, "wrist_pitch": 0.0, "gripper": 12.0}}}, None, None)
+    assert fsm.state == ArmState.DELIVER
+    assert fsm._deliver_step == 0
+    assert cmd1["joints"]["gripper"] == fsm._gripper_close_deg
+
+    # Telemetry matches target angles -> advances to deliver_step 1 (opening gripper)
+    cmd2 = fsm.step({"state": {"angles": {**cmd1["joints"]}}}, None, None)
+    assert fsm.state == ArmState.DELIVER
+    assert fsm._deliver_step == 1
+
+    # Gripper opens and settles -> transitions to LOOKOUT
+    fsm._deliver_open_at -= 0.3
+    open_angles = dict(cmd2["joints"])
+    open_angles["gripper"] = float(cfg["poses"]["LOOKOUT"]["gripper"])
+    fsm.step({"state": {"angles": open_angles}}, None, None)
+    assert fsm.state == ArmState.LOOKOUT
+
+
+def test_rangefinder_discards_out_of_range_outliers() -> None:
+    from rpi_client.sensors import Rangefinder
+
+    cfg = _load_config()
+    rf = Rangefinder(cfg, mock=True)
+    rf.set_mock_distance_mm(100.0)
+    assert rf.read_mm() == 100.0
+    rf.set_mock_distance_mm(8190.0)
+    assert rf.read_mm() == 100.0
+    rf.close()
+
+

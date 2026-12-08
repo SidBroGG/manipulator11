@@ -110,13 +110,16 @@ class VisionPipeline:
 
         self.width = int(net_cfg.get("video_width", 640))
         self.height = int(net_cfg.get("video_height", 480))
+        self.hfov_deg = float(vis_cfg.get("camera_hfov_deg", 54.0))
+        self.vfov_deg = float(vis_cfg.get("camera_vfov_deg", 41.0))
         self.laser_offset_px = sensors_cfg.get("laser_offset_px", [0, 12])
 
         self._hand_landmarker = None
         self._yolo = None
-        self._face_cascade = None
         self._yolo_classes = vis_cfg.get("yolo_classes")
         self._person_conf = float(vis_cfg.get("person_conf", 0.4))
+        self._gesture_confirm_frames = max(1, int(vis_cfg.get("gesture_confirm_frames", 4)))
+        self._gesture_streak = 0
         self._last_ts_ms = 0
         self._last_hand_landmarks: Optional[list[Tuple[float, float]]] = None
         self._last_gesture_hit: Optional[Tuple[float, float, float]] = None
@@ -125,8 +128,6 @@ class VisionPipeline:
         if not mock:
             self._init_mediapipe(vis_cfg.get("hand_landmarker_model", "models/hand_landmarker.task"))
             self._init_yolo(vis_cfg.get("yolo_model", "models/yolo26n.pt"))
-            if self._yolo is None:
-                self._init_face_cascade()
 
     def _init_mediapipe(self, model_path: str) -> None:
         if not Path(model_path).exists():
@@ -172,19 +173,6 @@ class VisionPipeline:
         except Exception as exc:
             logger.info("YOLO unavailable (%s); using OpenCV contour detector.", exc)
 
-    def _init_face_cascade(self) -> None:
-        if cv2 is None or not hasattr(cv2, "data"):
-            return
-        try:
-            cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
-            if cascade_path.exists():
-                cascade = cv2.CascadeClassifier(str(cascade_path))
-                if not cascade.empty():
-                    self._face_cascade = cascade
-                    logger.info("Initialized OpenCV Haar face cascade fallback for LOOKOUT.")
-        except Exception as exc:
-            logger.debug("Face cascade unavailable: %s", exc)
-
     @property
     def hand_detected(self) -> bool:
         """Return True if a hand was detected in the most recent frame."""
@@ -195,12 +183,14 @@ class VisionPipeline:
         bgr_frame: np.ndarray,
         camera_origin_xyz: Tuple[float, float, float] = (0.18, 0.0, 0.28),
         base_deg: float = 0.0,
+        camera_pitch_deg: float = -5.0,
     ) -> Optional[PointingGestureResult]:
         """Detect pointing finger via MediaPipe Tasks HandLandmarker and intersect ray with Z=0."""
         self._last_hand_landmarks = None
         self._last_gesture_hit = None
         self._last_gesture_status = ""
         if self._hand_landmarker is None or cv2 is None:
+            self._gesture_streak = 0
             return None
 
         rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
@@ -210,11 +200,13 @@ class VisionPipeline:
 
         result = self._hand_landmarker.detect_for_video(mp_image, ts_ms)
         if not result.hand_landmarks:
+            self._gesture_streak = 0
             return None
 
         lm = result.hand_landmarks[0]
         self._last_hand_landmarks = [(float(p.x), float(p.y)) for p in lm]
         if not is_pointing_gesture(lm):
+            self._gesture_streak = 0
             self._last_gesture_status = "not_pointing"
             return None
 
@@ -223,18 +215,25 @@ class VisionPipeline:
         tip = lm[8]
         wrist = lm[0]
 
-        # Project normalized image coordinates to an approximate camera-space 3D ray, rotated by base_deg
+        # Camera-space pointing vector scaled by configured FOV
+        dx_cam = (float(tip.x) - float(mcp.x)) * (2.0 * math.tan(math.radians(self.hfov_deg) / 2.0))
+        dy_cam = (float(tip.y) - float(mcp.y)) * (2.0 * math.tan(math.radians(self.vfov_deg) / 2.0))
+        dz_cam = float(tip.z) - float(mcp.z)
+
+        # Rotate camera-space ray into world frame using base yaw (base_deg) and end-effector pitch (camera_pitch_deg)
         b = math.radians(base_deg)
+        a3 = math.radians(camera_pitch_deg)
         cb, sb = math.cos(b), math.sin(b)
-        lx = -(tip.y - mcp.y)
-        ly = -(tip.x - mcp.x)
-        ray_dir = np.array([
-            lx * cb - ly * sb,
-            lx * sb + ly * cb,
-            -0.6 + (tip.z - mcp.z),
-        ], dtype=float)
+        ca, sa = math.cos(a3), math.sin(a3)
+
+        x_cam_w = np.array([sb, -cb, 0.0], dtype=float)
+        y_cam_w = np.array([sa * cb, sa * sb, -ca], dtype=float)
+        z_cam_w = np.array([ca * cb, ca * sb, sa], dtype=float)
+
+        ray_dir = dx_cam * x_cam_w + dy_cam * y_cam_w + dz_cam * z_cam_w
         norm = np.linalg.norm(ray_dir)
         if norm < 1e-6:
+            self._gesture_streak = 0
             self._last_gesture_status = "ray_missed"
             return None
         ray_dir /= norm
@@ -242,13 +241,21 @@ class VisionPipeline:
         origin = np.array(camera_origin_xyz, dtype=float)
         hit = intersect_ray_with_table_z0(origin, ray_dir)
         if hit is None:
+            self._gesture_streak = 0
             self._last_gesture_status = "ray_missed"
             return None
+
+        self._gesture_streak += 1
         self._last_gesture_hit = hit
+        if self._gesture_streak < self._gesture_confirm_frames:
+            self._last_gesture_status = f"confirming ({self._gesture_streak}/{self._gesture_confirm_frames})"
+            return None
+
         self._last_gesture_status = "hit"
+        self._gesture_streak = 0
 
         local_dx = 0.05
-        local_dy = -(wrist.x - 0.5) * 0.3
+        local_dy = -(float(wrist.x) - 0.5) * 0.3
         palm_xyz = (
             float(origin[0] + local_dx * cb - local_dy * sb),
             float(origin[1] + local_dx * sb + local_dy * cb),
@@ -279,6 +286,7 @@ class VisionPipeline:
                     error_px=(cx - target_x, cy - target_y),
                     label="yolo_obj",
                 )
+            return None
 
         if cv2 is None:
             return None
@@ -337,21 +345,6 @@ class VisionPipeline:
                         error_px=(cx - target_x, cy - target_y),
                         label="person",
                     )
-
-        if self._face_cascade is not None and cv2 is not None:
-            gray = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
-            faces = self._face_cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(40, 40))
-            if len(faces) > 0:
-                x, y, w, h = max(faces, key=lambda f: int(f[2]) * int(f[3]))
-                cx = x + w / 2.0
-                cy = y + h / 2.0
-                return ObjectDetection(
-                    cx=cx,
-                    cy=cy,
-                    bbox=(int(x), int(y), int(x + w), int(y + h)),
-                    error_px=(cx - target_x, cy - target_y),
-                    label="person",
-                )
 
         return None
 

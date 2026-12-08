@@ -158,6 +158,7 @@ class ActuatorController:
         self._current_steps: int = 0
         self._target_steps: int = 0
         self._step_velocity: float = 0.0
+        self._step_accum: float = 0.0
 
         # Start in PARK pose with immediate active PWM hold to prevent collapse
         park_pose = self.poses_cfg["PARK"]
@@ -175,6 +176,7 @@ class ActuatorController:
 
         self._apply_all_servos(force=True)
 
+        self.shutdown_requested = threading.Event()
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._control_loop, daemon=True, name="ActuatorLoop")
         self._thread.start()
@@ -186,9 +188,7 @@ class ActuatorController:
                 signal.signal(signal.SIGTERM, self._signal_handler)
 
     def _signal_handler(self, signum: int, _frame: Any) -> None:
-        logger.warning("Received signal %s; parking manipulator safely...", signum)
-        self.safe_park_and_shutdown()
-        raise SystemExit(0)
+        self.shutdown_requested.set()
 
     def feed_watchdog(self) -> None:
         """Reset watchdog timer on valid command/heartbeat from host."""
@@ -259,6 +259,7 @@ class ActuatorController:
                     self._target_angles = dict(self._current_angles)
                     self._target_steps = self._current_steps
                     self._step_velocity = 0.0
+                    self._step_accum = 0.0
                     self._watchdog_triggered = True
                     if hasattr(self.pi, "wave_tx_stop"):
                         self.pi.wave_tx_stop()
@@ -268,6 +269,8 @@ class ActuatorController:
     def step_tick(self, dt: float) -> None:
         """Advance one control tick (50 Hz): interpolate servos, step NEMA 17, and enforce watchdog."""
         self.check_watchdog()
+        direction = 0
+        steps_this_tick = 0
         with self._lock:
             if not self._pwm_active:
                 return
@@ -286,14 +289,19 @@ class ActuatorController:
             if changed:
                 self._apply_all_servos()
 
-            self._advance_stepper(dt)
+            direction, steps_this_tick = self._plan_stepper_tick(dt)
 
-    def _advance_stepper(self, dt: float) -> None:
-        """Trapezoidal acceleration/deceleration step generator for NEMA 17 + A4988."""
+        if steps_this_tick > 0:
+            self.pi.write(self._gpio_dir, 1 if direction > 0 else 0)
+            self._emit_stepper_pulses(steps_this_tick, dt)
+
+    def _plan_stepper_tick(self, dt: float) -> tuple[int, int]:
+        """Trapezoidal acceleration/deceleration step planner with fractional step accumulator."""
         diff_steps = self._target_steps - self._current_steps
         if diff_steps == 0:
             self._step_velocity = 0.0
-            return
+            self._step_accum = 0.0
+            return (0, 0)
 
         max_spd = float(self.stepper_cfg.get("max_speed_steps_s", 400.0))
         accel = float(self.stepper_cfg.get("accel_steps_s2", 800.0))
@@ -306,12 +314,15 @@ class ActuatorController:
         else:
             self._step_velocity = min(max_spd, self._step_velocity + accel * dt)
 
-        steps_this_tick = max(1, int(round(self._step_velocity * dt)))
-        steps_this_tick = min(steps_this_tick, abs(diff_steps))
+        self._step_accum += self._step_velocity * dt
+        steps_this_tick = int(self._step_accum)
+        if steps_this_tick <= 0:
+            return (0, 0)
 
-        self.pi.write(self._gpio_dir, 1 if direction > 0 else 0)
-        self._emit_stepper_pulses(steps_this_tick, dt)
+        self._step_accum -= steps_this_tick
+        steps_this_tick = min(steps_this_tick, abs(diff_steps))
         self._current_steps += direction * steps_this_tick
+        return (direction, steps_this_tick)
 
     def _emit_stepper_pulses(self, steps_count: int, dt: float) -> None:
         """Emit evenly spaced step pulses using pigpio DMA waveforms when available."""
@@ -388,14 +399,20 @@ class ActuatorController:
         logger.info("Manipulator parked safely; PWM disabled.")
 
     def _control_loop(self) -> None:
-        dt = 1.0 / self.control_hz
+        period = 1.0 / self.control_hz
+        last_t = time.monotonic() - period
+        next_deadline = time.monotonic() + period
         while not self._stop_event.is_set():
-            t0 = time.monotonic()
-            self.step_tick(dt)
-            elapsed = time.monotonic() - t0
-            sleep_time = dt - elapsed
+            now = time.monotonic()
+            real_dt = min(0.1, max(1e-4, now - last_t))
+            last_t = now
+            self.step_tick(real_dt)
+            sleep_time = next_deadline - time.monotonic()
             if sleep_time > 0:
                 time.sleep(sleep_time)
+                next_deadline += period
+            else:
+                next_deadline = time.monotonic() + period
 
     def safe_park_and_shutdown(self, timeout_s: float = 8.0) -> None:
         """Smoothly move to PARK pose first, then disable PWM and stop pigpio."""

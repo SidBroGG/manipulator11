@@ -83,6 +83,7 @@
       "us_max": 1750,
       "angle_min": 0.0,
       "angle_max": 90.0,
+      "close_angle_deg": 12.0,
       "inverted": false,
       "load_bearing": false
     }
@@ -111,11 +112,6 @@
     "laser_offset_px": [
       0,
       12
-    ],
-    "laser_offset_m": [
-      0.0,
-      0.0,
-      -0.015
     ],
     "grasp_distance_mm": 65.0
   },
