@@ -118,6 +118,7 @@ class VisionPipeline:
         self._last_ts_ms = 0
         self._last_hand_landmarks: Optional[list[Tuple[float, float]]] = None
         self._last_gesture_hit: Optional[Tuple[float, float, float]] = None
+        self._last_gesture_status: str = ""
 
         if not mock:
             self._init_mediapipe(vis_cfg.get("hand_landmarker_model", "models/hand_landmarker.task"))
@@ -169,6 +170,7 @@ class VisionPipeline:
         """Detect pointing finger via MediaPipe Tasks HandLandmarker and intersect ray with Z=0."""
         self._last_hand_landmarks = None
         self._last_gesture_hit = None
+        self._last_gesture_status = ""
         if self._hand_landmarker is None or cv2 is None:
             return None
 
@@ -184,6 +186,7 @@ class VisionPipeline:
         lm = result.hand_landmarks[0]
         self._last_hand_landmarks = [(float(p.x), float(p.y)) for p in lm]
         if not is_pointing_gesture(lm):
+            self._last_gesture_status = "not_pointing"
             return None
 
         # Index finger: MCP (5) -> TIP (8), Wrist (0)
@@ -203,14 +206,17 @@ class VisionPipeline:
         ], dtype=float)
         norm = np.linalg.norm(ray_dir)
         if norm < 1e-6:
+            self._last_gesture_status = "ray_missed"
             return None
         ray_dir /= norm
 
         origin = np.array(camera_origin_xyz, dtype=float)
         hit = intersect_ray_with_table_z0(origin, ray_dir)
         if hit is None:
+            self._last_gesture_status = "ray_missed"
             return None
         self._last_gesture_hit = hit
+        self._last_gesture_status = "hit"
 
         local_dx = 0.05
         local_dy = -(wrist.x - 0.5) * 0.3
@@ -280,7 +286,15 @@ class VisionPipeline:
         h, w = bgr_frame.shape[:2]
         pts = [(int(x * w), int(y * h)) for x, y in self._last_hand_landmarks]
         hit = gesture.table_target_xyz if gesture is not None else self._last_gesture_hit
-        color = (0, 255, 0) if hit is not None else (0, 165, 255)
+        if hit is not None:
+            color = (0, 255, 0)
+            label = f"GESTURE: ({hit[0]:.2f}, {hit[1]:.2f})m"
+        elif self._last_gesture_status == "ray_missed":
+            color = (0, 80, 255)
+            label = "POINTING: ray missed table"
+        else:
+            color = (0, 165, 255)
+            label = "HAND: show pointing gesture"
 
         for a, b in _HAND_CONNECTIONS:
             cv2.line(bgr_frame, pts[a], pts[b], (200, 200, 200), 1, cv2.LINE_AA)
@@ -293,11 +307,6 @@ class VisionPipeline:
         ext_pt = (tip_pt[0] + (tip_pt[0] - mcp_pt[0]), tip_pt[1] + (tip_pt[1] - mcp_pt[1]))
         cv2.arrowedLine(bgr_frame, mcp_pt, ext_pt, color, 2, cv2.LINE_AA, tipLength=0.25)
 
-        label = (
-            f"GESTURE: ({hit[0]:.2f}, {hit[1]:.2f})m"
-            if hit is not None
-            else "HAND: point down at table"
-        )
         cv2.putText(bgr_frame, label, (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
     def close(self) -> None:
