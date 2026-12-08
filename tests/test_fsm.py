@@ -408,6 +408,92 @@ def test_detect_pointing_gesture_casts_ray_from_finger_3d_position() -> None:
     assert abs(hx - 0.20) < 0.03
     assert abs(hy - 0.05) < 0.03
     assert hz == 0.0
+    assert res.ray_dir_xyz is not None
+    rx, ry, rz = res.ray_dir_xyz
+    # Expected unit ray direction: (-0.59, -0.10, -0.25) normalized
+    assert rx < -0.8
+    assert ry < 0.0
+    assert rz < 0.0
+
+
+def test_slew_search_sweeps_along_pointing_ray_vector() -> None:
+    import math
+
+    cfg = _load_config()
+    kin = ManipulatorKinematics(cfg)
+    fsm = ManipulatorFSM(cfg, kin)
+
+    # Pointing ray hits (0.22, 0.0) and points along +Y (tangential to base radius)
+    gesture = PointingGestureResult(
+        table_target_xyz=(0.22, 0.0, 0.0),
+        palm_deliver_xyz=(0.18, -0.08, 0.18),
+        confidence=0.95,
+        ray_dir_xyz=(0.0, 0.9, -0.43589),
+    )
+    fsm.step({"distance_mm": 200.0}, gesture, None, hand_detected=True)
+    assert fsm.state == ArmState.SLEW_SEARCH
+
+    # First step moves to anchor (0.22, 0.0, 0.12)
+    cmd0 = fsm.step({"distance_mm": 200.0}, None, None)
+    assert cmd0["cmd"] == "set_joints"
+    x0, y0, _ = kin.forward_kinematics(
+        cmd0["joints"]["base"],
+        cmd0["joints"]["shoulder"],
+        cmd0["joints"]["elbow"],
+        cmd0["joints"]["wrist_pitch"],
+    )
+    assert abs(x0 - 0.22) < 0.01
+    assert abs(y0 - 0.0) < 0.01
+
+    # Advance time: end-effector moves along +Y (the ray's XY tangent) while X stays near 0.22
+    for _ in range(5):
+        fsm._last_slew_tick -= 0.1
+        cmd = fsm.step({"distance_mm": 200.0}, None, None)
+    x1, y1, _ = kin.forward_kinematics(
+        cmd["joints"]["base"],
+        cmd["joints"]["shoulder"],
+        cmd["joints"]["elbow"],
+        cmd["joints"]["wrist_pitch"],
+    )
+    assert abs(x1 - 0.22) < 0.015
+    assert y1 > y0 + 0.02
+
+    # When object is detected after settle time, transitions to VISUAL_SERVO
+    det = ObjectDetection(cx=320.0, cy=240.0, bbox=(300, 220, 340, 260), error_px=(0.0, 0.0))
+    fsm._state_entered_at -= 0.6
+    fsm._last_slew_tick -= 0.05
+    fsm.step({"distance_mm": 200.0}, None, det)
+    assert fsm.state == ArmState.VISUAL_SERVO
+
+
+def test_slew_search_reverses_at_workspace_limit_and_times_out_to_lookout() -> None:
+    cfg = _load_config()
+    kin = ManipulatorKinematics(cfg)
+    fsm = ManipulatorFSM(cfg, kin)
+
+    # Ray pointing radially outward from near max reach (0.29, 0.0)
+    gesture = PointingGestureResult(
+        table_target_xyz=(0.29, 0.0, 0.0),
+        palm_deliver_xyz=(0.18, -0.08, 0.18),
+        confidence=0.95,
+        ray_dir_xyz=(0.95, 0.0, -0.31),
+    )
+    fsm.step({"distance_mm": 200.0}, gesture, None, hand_detected=True)
+    fsm.step({"distance_mm": 200.0}, None, None)
+
+    # Stepping outward hits reach limit and reverses sweep direction (-1.0)
+    for _ in range(6):
+        fsm._last_slew_tick -= 0.15
+        fsm.step({"distance_mm": 200.0}, None, None)
+        if fsm._slew_dir < 0:
+            break
+    assert fsm._slew_dir == -1.0
+
+    # Timeout without detection returns to LOOKOUT
+    fsm._state_entered_at -= fsm._slew_search_timeout_s + 0.5
+    cmd_timeout = fsm.step({"distance_mm": 200.0}, None, None)
+    assert fsm.state == ArmState.LOOKOUT
+    assert cmd_timeout == {"cmd": "move_pose", "pose": "LOOKOUT"}
 
 
 

@@ -32,6 +32,7 @@ class PointingGestureResult:
     table_target_xyz: Tuple[float, float, float]
     palm_deliver_xyz: Tuple[float, float, float]
     confidence: float
+    ray_dir_xyz: Optional[Tuple[float, float, float]] = None
 
 
 @dataclass
@@ -303,7 +304,12 @@ class VisionPipeline:
             float(cam_origin[1] + local_dx * sb + local_dy * cb),
             0.18,
         )
-        return PointingGestureResult(table_target_xyz=hit, palm_deliver_xyz=palm_xyz, confidence=0.9)
+        return PointingGestureResult(
+            table_target_xyz=hit,
+            palm_deliver_xyz=palm_xyz,
+            confidence=0.9,
+            ray_dir_xyz=(float(ray_dir[0]), float(ray_dir[1]), float(ray_dir[2])),
+        )
 
     def _is_person_box(self, box: Any, names: Any) -> bool:
         cls_attr = getattr(box, "cls", None)

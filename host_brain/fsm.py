@@ -35,6 +35,7 @@ class ManipulatorFSM:
         self.state = ArmState.LOOKOUT
         self._state_entered_at = time.monotonic()
         self.target_table_xyz: Optional[Tuple[float, float, float]] = None
+        self.target_ray_dir: Optional[Tuple[float, float, float]] = None
         self.deliver_palm_xyz: Optional[Tuple[float, float, float]] = None
         self._current_joints: Dict[str, float] = dict(self.poses["LOOKOUT"])
         self._grasp_step = 0
@@ -75,6 +76,14 @@ class ManipulatorFSM:
         self._grasp_pitch_deg: float = -75.0
         self._deliver_step: int = 0
         self._deliver_open_at: float = 0.0
+        self._slew_search_speed_m_s = float(vis_cfg.get("slew_search_speed_m_s", 0.08))
+        self._slew_search_range_m = float(vis_cfg.get("slew_search_range_m", 0.12))
+        self._slew_search_timeout_s = float(vis_cfg.get("slew_search_timeout_s", 5.0))
+        self._slew_search_settle_s = float(vis_cfg.get("slew_search_settle_s", 0.4))
+        self._last_slew_tick: float = time.monotonic()
+        self._slew_offset_m: float = 0.0
+        self._slew_dir: float = 1.0
+        self._slew_anchor: Optional[Tuple[float, float]] = None
 
     def transition(self, new_state: ArmState) -> None:
         logger.info("FSM: %s -> %s", self.state.name, new_state.name)
@@ -87,6 +96,11 @@ class ManipulatorFSM:
             self._last_hand_seen_at = None
             self._last_person_seen_at = None
             self._lookout_pitch_deg = self._lookout_default_pitch
+        elif new_state == ArmState.SLEW_SEARCH:
+            self._last_slew_tick = now
+            self._slew_offset_m = 0.0
+            self._slew_dir = 1.0
+            self._slew_anchor = None
         elif new_state == ArmState.VISUAL_SERVO:
             self._last_detection_at = now
         elif new_state == ArmState.LASER_GRASP:
@@ -95,8 +109,18 @@ class ManipulatorFSM:
             self._deliver_step = 0
             self._deliver_open_at = now
 
-    def _solve_slew_ik(self, tx: float, ty: float) -> Dict[str, float]:
-        """Solve IK for SLEW_SEARCH across pitch angles, clamping radius along bearing if needed."""
+    def _solve_ik_at_xy(self, px: float, py: float) -> Optional[Dict[str, float]]:
+        """Solve IK at table search height (z=0.12m) across pitch candidates."""
+        for pitch_deg in (-75.0, -60.0, -45.0):
+            try:
+                ik = self.kin.inverse_kinematics(px, py, 0.12, pitch_deg=pitch_deg)
+                return ik.to_dict()
+            except ValueError:
+                continue
+        return None
+
+    def _resolve_slew_anchor(self, tx: float, ty: float) -> Tuple[float, float, Dict[str, float]]:
+        """Resolve reachable anchor (x, y) and joint angles for SLEW_SEARCH."""
         r = math.hypot(tx, ty)
         if r > 1e-6:
             base_deg = math.degrees(math.atan2(ty, tx))
@@ -113,11 +137,26 @@ class ManipulatorFSM:
             for pitch_deg in (-75.0, -60.0, -45.0):
                 try:
                     ik = self.kin.inverse_kinematics(cx, cy, 0.12, pitch_deg=pitch_deg)
-                    return ik.to_dict()
+                    return cx, cy, ik.to_dict()
                 except ValueError as exc:
                     last_exc = exc
         assert last_exc is not None
         raise last_exc
+
+    def _solve_slew_ik(self, tx: float, ty: float) -> Dict[str, float]:
+        """Solve IK for SLEW_SEARCH across pitch angles, clamping radius along bearing if needed."""
+        _, _, joints = self._resolve_slew_anchor(tx, ty)
+        return joints
+
+    def _slew_ray_unit_xy(self) -> Optional[Tuple[float, float]]:
+        """Return normalized XY direction of the pointing finger ray on the table plane."""
+        if self.target_ray_dir is None:
+            return None
+        rx, ry, _ = self.target_ray_dir
+        norm = math.hypot(rx, ry)
+        if norm <= 1e-4:
+            return None
+        return (rx / norm, ry / norm)
 
     @staticmethod
     def _angles_reached(
@@ -153,6 +192,7 @@ class ManipulatorFSM:
         if self.state == ArmState.LOOKOUT:
             if gesture is not None:
                 self.target_table_xyz = gesture.table_target_xyz
+                self.target_ray_dir = gesture.ray_dir_xyz
                 self.deliver_palm_xyz = gesture.palm_deliver_xyz
                 self.transition(ArmState.SLEW_SEARCH)
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}
@@ -218,18 +258,54 @@ class ManipulatorFSM:
             return {"cmd": "set_joints", "joints": dict(joints)}
 
         if self.state == ArmState.SLEW_SEARCH:
+            now = time.monotonic()
             tx, ty, _ = self.target_table_xyz or (0.20, 0.0, 0.0)
-            try:
-                self._current_joints = self._solve_slew_ik(tx, ty)
-                self._current_joints["gripper"] = float(self.poses["LOOKOUT"]["gripper"])
-            except ValueError as exc:
-                logger.warning("IK failed in SLEW_SEARCH: %s; returning to LOOKOUT.", exc)
+            if self._slew_anchor is None:
+                try:
+                    ax, ay, joints = self._resolve_slew_anchor(tx, ty)
+                except ValueError as exc:
+                    logger.warning("IK failed in SLEW_SEARCH: %s; returning to LOOKOUT.", exc)
+                    self.target_table_xyz = None
+                    self.target_ray_dir = None
+                    self.deliver_palm_xyz = None
+                    self.transition(ArmState.LOOKOUT)
+                    return {"cmd": "move_pose", "pose": "LOOKOUT"}
+                self._slew_anchor = (ax, ay)
+                self._current_joints = joints
+            else:
+                ax, ay = self._slew_anchor
+                dt = min(0.2, max(0.0, now - self._last_slew_tick))
+                ray_xy = self._slew_ray_unit_xy()
+                if ray_xy is not None and dt > 0.0:
+                    ux, uy = ray_xy
+                    s_next = self._slew_offset_m + self._slew_dir * self._slew_search_speed_m_s * dt
+                    if s_next >= self._slew_search_range_m:
+                        s_next = self._slew_search_range_m
+                        self._slew_dir = -1.0
+                    elif s_next <= -self._slew_search_range_m:
+                        s_next = -self._slew_search_range_m
+                        self._slew_dir = 1.0
+
+                    joints = self._solve_ik_at_xy(ax + s_next * ux, ay + s_next * uy)
+                    if joints is not None:
+                        self._slew_offset_m = s_next
+                        self._current_joints = joints
+                    else:
+                        self._slew_dir = -self._slew_dir
+
+            self._last_slew_tick = now
+            self._current_joints["gripper"] = float(self.poses["LOOKOUT"]["gripper"])
+
+            elapsed = now - self._state_entered_at
+            if detection is not None and elapsed > self._slew_search_settle_s:
+                self.transition(ArmState.VISUAL_SERVO)
+            elif elapsed > self._slew_search_timeout_s:
+                logger.warning("SLEW_SEARCH timed out without object detection; returning to LOOKOUT.")
+                self.target_table_xyz = None
+                self.target_ray_dir = None
+                self.deliver_palm_xyz = None
                 self.transition(ArmState.LOOKOUT)
                 return {"cmd": "move_pose", "pose": "LOOKOUT"}
-
-            elapsed = time.monotonic() - self._state_entered_at
-            if (detection is not None and elapsed > 0.5) or elapsed > 1.5:
-                self.transition(ArmState.VISUAL_SERVO)
             return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
         if self.state == ArmState.VISUAL_SERVO:
@@ -259,6 +335,7 @@ class ManipulatorFSM:
             elif (now - self._last_detection_at) > 2.5:
                 logger.warning("VISUAL_SERVO lost target for >2.5s; returning to LOOKOUT.")
                 self.target_table_xyz = None
+                self.target_ray_dir = None
                 self.deliver_palm_xyz = None
                 self.transition(ArmState.LOOKOUT)
                 return {"cmd": "move_pose", "pose": "LOOKOUT"}
@@ -341,6 +418,7 @@ class ManipulatorFSM:
             gripper_opened = self._angles_reached(telemetry, joints, ("gripper",), tol_deg=3.0)
             if (gripper_opened and (now - self._deliver_open_at) > 0.25) or (now - self._deliver_open_at) > 1.5:
                 self.target_table_xyz = None
+                self.target_ray_dir = None
                 self.deliver_palm_xyz = None
                 self.transition(ArmState.LOOKOUT)
             return {"cmd": "set_joints", "joints": joints}
