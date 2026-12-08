@@ -136,7 +136,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "vision": {
         "hand_landmarker_model": "models/hand_landmarker.task",
-        "yolo_model": "yolo26n.pt",
+        "yolo_model": "models/yolo26n.pt",
         "camera_hfov_deg": 54.0,
         "camera_vfov_deg": 41.0,
     },

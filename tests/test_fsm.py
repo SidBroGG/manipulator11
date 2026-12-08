@@ -206,3 +206,16 @@ def test_detect_person_selects_largest_yolo_person() -> None:
     assert det.cx == 300.0
     assert det.cy == 170.0
     assert det.error_px == (300.0 - 320.0, 170.0 - 240.0)
+
+
+def test_resolve_yolo_model_path_uses_models_dir(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    resolved_bare = VisionPipeline._resolve_yolo_model_path("yolo26n.pt")
+    assert resolved_bare == str(tmp_path / "models" / "yolo26n.pt") or resolved_bare == str(
+        tmp_path.joinpath("models", "yolo26n.pt").relative_to(tmp_path)
+    )
+    assert (tmp_path / "models").is_dir()
+
+    resolved_explicit = VisionPipeline._resolve_yolo_model_path("models/custom.pt")
+    assert resolved_explicit.replace("\\", "/") == "models/custom.pt"
+

@@ -124,7 +124,7 @@ class VisionPipeline:
 
         if not mock:
             self._init_mediapipe(vis_cfg.get("hand_landmarker_model", "models/hand_landmarker.task"))
-            self._init_yolo(vis_cfg.get("yolo_model", "yolo26n.pt"))
+            self._init_yolo(vis_cfg.get("yolo_model", "models/yolo26n.pt"))
             if self._yolo is None:
                 self._init_face_cascade()
 
@@ -151,12 +151,24 @@ class VisionPipeline:
         except Exception as exc:
             logger.warning("Failed to initialize MediaPipe HandLandmarker: %s", exc)
 
+    @staticmethod
+    def _resolve_yolo_model_path(model_name: str) -> str:
+        """Ensure local/bare YOLO model names resolve inside the models/ directory."""
+        if "://" in model_name:
+            return model_name
+        model_path = Path(model_name)
+        if model_path.parent == Path("."):
+            model_path = Path("models") / model_path
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        return str(model_path)
+
     def _init_yolo(self, model_name: str) -> None:
+        resolved = self._resolve_yolo_model_path(model_name)
         try:
             from ultralytics import YOLO  # type: ignore
 
-            self._yolo = YOLO(model_name)
-            logger.info("Loaded Ultralytics model %s.", model_name)
+            self._yolo = YOLO(resolved)
+            logger.info("Loaded Ultralytics model %s.", resolved)
         except Exception as exc:
             logger.info("YOLO unavailable (%s); using OpenCV contour detector.", exc)
 
