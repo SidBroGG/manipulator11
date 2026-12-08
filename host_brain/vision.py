@@ -215,12 +215,46 @@ class VisionPipeline:
         tip = lm[8]
         wrist = lm[0]
 
-        # Camera-space pointing vector scaled by configured FOV
-        dx_cam = (float(tip.x) - float(mcp.x)) * (2.0 * math.tan(math.radians(self.hfov_deg) / 2.0))
-        dy_cam = (float(tip.y) - float(mcp.y)) * (2.0 * math.tan(math.radians(self.vfov_deg) / 2.0))
-        dz_cam = float(tip.z) - float(mcp.z)
+        tx_scale = 2.0 * math.tan(math.radians(self.hfov_deg) / 2.0)
+        ty_scale = 2.0 * math.tan(math.radians(self.vfov_deg) / 2.0)
 
-        # Rotate camera-space ray into world frame using base yaw (base_deg) and end-effector pitch (camera_pitch_deg)
+        wlm = None
+        if getattr(result, "hand_world_landmarks", None):
+            wlm = result.hand_world_landmarks[0]
+
+        # Estimate hand depth Z_c (meters from camera) using metric palm size vs angular span
+        z_cam_dist = 0.70
+        if wlm is not None and len(wlm) >= 18:
+            sum_world_xy = 0.0
+            sum_ang = 0.0
+            for i, j in ((0, 5), (0, 9), (0, 17), (5, 17)):
+                du = (float(lm[j].x) - float(lm[i].x)) * tx_scale
+                dv = (float(lm[j].y) - float(lm[i].y)) * ty_scale
+                sum_ang += math.hypot(du, dv)
+                sum_world_xy += math.hypot(
+                    float(wlm[j].x) - float(wlm[i].x),
+                    float(wlm[j].y) - float(wlm[i].y),
+                )
+            if sum_ang > 1e-4 and sum_world_xy > 1e-4:
+                z_cam_dist = max(0.25, min(2.0, sum_world_xy / sum_ang))
+        else:
+            du = (float(lm[9].x) - float(lm[0].x)) * tx_scale
+            dv = (float(lm[9].y) - float(lm[0].y)) * ty_scale
+            d_ang = math.hypot(du, dv)
+            if d_ang > 1e-4:
+                z_cam_dist = max(0.25, min(2.0, 0.09 / d_ang))
+
+        # Camera-space pointing vector
+        if wlm is not None and len(wlm) >= 9:
+            dx_cam = float(wlm[8].x) - float(wlm[5].x)
+            dy_cam = float(wlm[8].y) - float(wlm[5].y)
+            dz_cam = float(wlm[8].z) - float(wlm[5].z)
+        else:
+            dx_cam = (float(tip.x) - float(mcp.x)) * tx_scale
+            dy_cam = (float(tip.y) - float(mcp.y)) * ty_scale
+            dz_cam = (float(tip.z) - float(mcp.z)) * tx_scale
+
+        # Rotate camera-space ray and finger origin into world frame
         b = math.radians(base_deg)
         a3 = math.radians(camera_pitch_deg)
         cb, sb = math.cos(b), math.sin(b)
@@ -238,8 +272,16 @@ class VisionPipeline:
             return None
         ray_dir /= norm
 
-        origin = np.array(camera_origin_xyz, dtype=float)
-        hit = intersect_ray_with_table_z0(origin, ray_dir)
+        u_mcp = (float(mcp.x) - 0.5) * tx_scale
+        v_mcp = (float(mcp.y) - 0.5) * ty_scale
+        cam_origin = np.array(camera_origin_xyz, dtype=float)
+        finger_origin = (
+            cam_origin
+            + (u_mcp * z_cam_dist) * x_cam_w
+            + (v_mcp * z_cam_dist) * y_cam_w
+            + z_cam_dist * z_cam_w
+        )
+        hit = intersect_ray_with_table_z0(finger_origin, ray_dir, min_dist=0.05, max_dist=2.5)
         if hit is None:
             self._gesture_streak = 0
             self._last_gesture_status = "ray_missed"
@@ -257,8 +299,8 @@ class VisionPipeline:
         local_dx = 0.05
         local_dy = -(float(wrist.x) - 0.5) * 0.3
         palm_xyz = (
-            float(origin[0] + local_dx * cb - local_dy * sb),
-            float(origin[1] + local_dx * sb + local_dy * cb),
+            float(cam_origin[0] + local_dx * cb - local_dy * sb),
+            float(cam_origin[1] + local_dx * sb + local_dy * cb),
             0.18,
         )
         return PointingGestureResult(table_target_xyz=hit, palm_deliver_xyz=palm_xyz, confidence=0.9)

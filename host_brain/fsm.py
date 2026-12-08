@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from enum import Enum, auto
 from typing import Any, Dict, Optional, Tuple
@@ -93,6 +94,30 @@ class ManipulatorFSM:
         elif new_state == ArmState.DELIVER:
             self._deliver_step = 0
             self._deliver_open_at = now
+
+    def _solve_slew_ik(self, tx: float, ty: float) -> Dict[str, float]:
+        """Solve IK for SLEW_SEARCH across pitch angles, clamping radius along bearing if needed."""
+        r = math.hypot(tx, ty)
+        if r > 1e-6:
+            base_deg = math.degrees(math.atan2(ty, tx))
+            if not (self._min_base_deg <= base_deg <= self._max_base_deg):
+                raise ValueError(f"Base angle {base_deg:.1f} outside soft limits")
+            ux, uy = tx / r, ty / r
+            r_clamped = max(0.17, min(0.30, r))
+            candidates = [(tx, ty), (ux * r_clamped, uy * r_clamped)]
+        else:
+            candidates = [(0.20, 0.0)]
+
+        last_exc: Optional[ValueError] = None
+        for cx, cy in candidates:
+            for pitch_deg in (-75.0, -60.0, -45.0):
+                try:
+                    ik = self.kin.inverse_kinematics(cx, cy, 0.12, pitch_deg=pitch_deg)
+                    return ik.to_dict()
+                except ValueError as exc:
+                    last_exc = exc
+        assert last_exc is not None
+        raise last_exc
 
     @staticmethod
     def _angles_reached(
@@ -195,15 +220,15 @@ class ManipulatorFSM:
         if self.state == ArmState.SLEW_SEARCH:
             tx, ty, _ = self.target_table_xyz or (0.20, 0.0, 0.0)
             try:
-                ik = self.kin.inverse_kinematics(tx, ty, 0.12, pitch_deg=-75.0)
-                self._current_joints = ik.to_dict()
+                self._current_joints = self._solve_slew_ik(tx, ty)
                 self._current_joints["gripper"] = float(self.poses["LOOKOUT"]["gripper"])
             except ValueError as exc:
                 logger.warning("IK failed in SLEW_SEARCH: %s; returning to LOOKOUT.", exc)
                 self.transition(ArmState.LOOKOUT)
                 return {"cmd": "move_pose", "pose": "LOOKOUT"}
 
-            if detection is not None or (time.monotonic() - self._state_entered_at) > 1.5:
+            elapsed = time.monotonic() - self._state_entered_at
+            if (detection is not None and elapsed > 0.5) or elapsed > 1.5:
                 self.transition(ArmState.VISUAL_SERVO)
             return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 

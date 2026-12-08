@@ -270,3 +270,100 @@ def test_rangefinder_discards_out_of_range_outliers() -> None:
     rf.close()
 
 
+def test_slew_search_handles_extended_and_near_table_targets() -> None:
+    cfg = _load_config()
+    kin = ManipulatorKinematics(cfg)
+    fsm = ManipulatorFSM(cfg, kin)
+
+    for tx, ty in ((0.26, 0.05), (0.38, 0.05), (0.10, 0.02)):
+        fsm.target_table_xyz = (tx, ty, 0.0)
+        fsm.transition(ArmState.SLEW_SEARCH)
+        cmd = fsm.step({"distance_mm": 200.0}, None, None)
+        assert fsm.state == ArmState.SLEW_SEARCH
+        assert cmd["cmd"] == "set_joints"
+
+    # Target behind the robot's base soft limits still aborts to LOOKOUT
+    fsm.target_table_xyz = (-0.20, 0.0, 0.0)
+    fsm.transition(ArmState.SLEW_SEARCH)
+    cmd_back = fsm.step({"distance_mm": 200.0}, None, None)
+    assert fsm.state == ArmState.LOOKOUT
+    assert cmd_back == {"cmd": "move_pose", "pose": "LOOKOUT"}
+
+
+def test_detect_pointing_gesture_casts_ray_from_finger_3d_position() -> None:
+    import math
+    import numpy as np
+
+    cfg = _load_config()
+    cfg["vision"]["gesture_confirm_frames"] = 1
+    vision = VisionPipeline(cfg, mock=True)
+
+    # Camera at (0.29, 0.0, 0.32), looking along +X (base=0, pitch=0)
+    # Finger MCP at world (0.79, 0.15, 0.25) -> in camera frame: Z_c = 0.50m, X_c = -0.15m, Y_c = +0.07m
+    # Pointing toward table target (0.20, 0.05, 0.0) -> dir_world = (-0.59, -0.10, -0.25)
+    # In camera frame: dx_cam = +0.10, dy_cam = +0.25, dz_cam = -0.59
+    tx_scale = 2.0 * math.tan(math.radians(vision.hfov_deg) / 2.0)
+    ty_scale = 2.0 * math.tan(math.radians(vision.vfov_deg) / 2.0)
+
+    z_c = 0.50
+    mcp_x_img = 0.5 + (-0.15 / z_c) / tx_scale
+    mcp_y_img = 0.5 + (0.07 / z_c) / ty_scale
+
+    # Build image landmarks (21 points) & metric world landmarks
+    lm = [SimpleNamespace(x=mcp_x_img, y=mcp_y_img, z=0.0) for _ in range(21)]
+    wlm = [SimpleNamespace(x=0.0, y=0.0, z=0.0) for _ in range(21)]
+
+    # Wrist (0) 9 cm above MCP (5) so pointing downward extends away from wrist
+    wlm[0] = SimpleNamespace(x=0.0, y=-0.09, z=0.0)
+    lm[0] = SimpleNamespace(x=mcp_x_img, y=mcp_y_img + (-0.09 / z_c) / ty_scale, z=0.0)
+    wlm[9] = SimpleNamespace(x=-0.03, y=0.0, z=0.0)
+    lm[9] = SimpleNamespace(x=mcp_x_img + (-0.03 / z_c) / tx_scale, y=mcp_y_img, z=0.0)
+    wlm[17] = SimpleNamespace(x=-0.06, y=0.02, z=0.0)
+    lm[17] = SimpleNamespace(x=mcp_x_img + (-0.06 / z_c) / tx_scale, y=mcp_y_img + (0.02 / z_c) / ty_scale, z=0.0)
+
+    # Index finger extended along (-0.59, -0.10, -0.25) -> cam (+0.10, +0.25, -0.59)
+    scale = 0.08 / math.sqrt(0.10**2 + 0.25**2 + 0.59**2)
+    dx, dy, dz = 0.10 * scale, 0.25 * scale, -0.59 * scale
+    wlm[5] = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+    wlm[6] = SimpleNamespace(x=dx * 0.5, y=dy * 0.5, z=dz * 0.5)
+    wlm[8] = SimpleNamespace(x=dx, y=dy, z=dz)
+    for idx, f in ((6, 0.5), (8, 1.0)):
+        zc_i = z_c + dz * f
+        lm[idx] = SimpleNamespace(
+            x=0.5 + ((-0.15 + dx * f) / zc_i) / tx_scale,
+            y=0.5 + ((0.07 + dy * f) / zc_i) / ty_scale,
+            z=dz * f,
+        )
+
+    # Curl middle, ring, pinky toward wrist (above MCP)
+    for mcp_i, pip_i, tip_i in ((9, 10, 12), (13, 14, 16), (17, 18, 20)):
+        lm[pip_i] = SimpleNamespace(x=lm[mcp_i].x, y=lm[mcp_i].y + 0.04, z=0.0)
+        lm[tip_i] = SimpleNamespace(x=lm[mcp_i].x, y=lm[mcp_i].y - 0.02, z=0.0)
+
+    vision._mp = SimpleNamespace(
+        Image=lambda image_format, data: data,
+        ImageFormat=SimpleNamespace(SRGB="SRGB"),
+    )
+    vision._hand_landmarker = SimpleNamespace(
+        detect_for_video=lambda img, ts: SimpleNamespace(
+            hand_landmarks=[lm],
+            hand_world_landmarks=[wlm],
+        )
+    )
+
+    # Mock cv2.cvtColor only if cv2 is None; in real env cv2 is available
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    res = vision.detect_pointing_gesture(
+        frame,
+        camera_origin_xyz=(0.29, 0.0, 0.32),
+        base_deg=0.0,
+        camera_pitch_deg=0.0,
+    )
+    assert res is not None
+    hx, hy, hz = res.table_target_xyz
+    assert abs(hx - 0.20) < 0.03
+    assert abs(hy - 0.05) < 0.03
+    assert hz == 0.0
+
+
+
