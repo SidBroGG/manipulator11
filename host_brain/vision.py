@@ -120,6 +120,7 @@ class VisionPipeline:
         self._hand_landmarker = None
         self._yolo = None
         self._yolo_classes = vis_cfg.get("yolo_classes")
+        self._yolo_conf = float(vis_cfg.get("yolo_conf", 0.25))
         self._person_conf = float(vis_cfg.get("person_conf", 0.4))
         self._gesture_confirm_frames = max(1, int(vis_cfg.get("gesture_confirm_frames", 4)))
         self._gesture_streak = 0
@@ -385,19 +386,21 @@ class VisionPipeline:
         target_y = self.height / 2.0 + float(self.laser_offset_px[1])
         detections: list[ObjectDetection] = []
 
+        person_boxes: list[Tuple[int, int, int, int]] = []
         if self._yolo is not None:
             results = self._yolo.predict(
                 bgr_frame,
                 verbose=False,
-                conf=0.4,
+                conf=self._yolo_conf,
                 classes=self._yolo_classes,
             )
             if results and results[0].boxes is not None and len(results[0].boxes) > 0:
                 names = getattr(results[0], "names", None) or getattr(self._yolo, "names", None)
                 for box in results[0].boxes:
-                    if self._is_person_box(box, names):
-                        continue
                     x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
+                    if self._is_person_box(box, names):
+                        person_boxes.append((x1, y1, x2, y2))
+                        continue
                     cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
                     detections.append(
                         ObjectDetection(
@@ -408,7 +411,8 @@ class VisionPipeline:
                             label="yolo_obj",
                         )
                     )
-            return detections
+            if detections:
+                return detections
 
         if cv2 is None:
             return detections
@@ -424,6 +428,8 @@ class VisionPipeline:
                 break
             x, y, w, h = cv2.boundingRect(contour)
             cx, cy = x + w / 2.0, y + h / 2.0
+            if any(px1 <= cx <= px2 and py1 <= cy <= py2 for px1, py1, px2, py2 in person_boxes):
+                continue
             detections.append(
                 ObjectDetection(
                     cx=cx,

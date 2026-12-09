@@ -678,6 +678,46 @@ def test_detect_target_objects_allows_skipping_unreachable_for_reachable() -> No
     assert selected.bbox == (300, 220, 340, 260)
 
 
+def test_detect_target_objects_falls_back_to_opencv_when_yolo_empty() -> None:
+    import numpy as np
+
+    cfg = _load_config()
+    vision = VisionPipeline(cfg, mock=True)
+    seen_confs: list[float] = []
+
+    class _FakeTensor:
+        def __init__(self, coords: list[int]) -> None:
+            self._coords = coords
+
+        def tolist(self) -> list[int]:
+            return self._coords
+
+    class _FakeBox:
+        def __init__(self, coords: list[int], cls_id: int) -> None:
+            self.xyxy = [_FakeTensor(coords)]
+            self.cls = [cls_id]
+
+    class _FakeYOLO:
+        names = {0: "person"}
+
+        def predict(self, *args, **kwargs):
+            seen_confs.append(float(kwargs["conf"]))
+            return [SimpleNamespace(boxes=[_FakeBox([10, 10, 120, 200], cls_id=0)], names=self.names)]
+
+    vision._yolo = _FakeYOLO()
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    # Saturated green object inside person bbox (ignored) and saturated blue object outside (picked up)
+    frame[40:90, 40:90] = (0, 255, 0)
+    frame[240:290, 300:350] = (255, 0, 0)
+
+    detections = vision.detect_target_objects(frame)
+    assert seen_confs == [0.25]
+    assert len(detections) == 1
+    assert detections[0].label == "cv_obj"
+    assert detections[0].bbox[0] >= 295
+
+
+
 
 
 
