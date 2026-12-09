@@ -46,6 +46,28 @@ class TestKinematics(unittest.TestCase):
         self.assertAlmostEqual(hit[1], 0.0, places=5)
         self.assertAlmostEqual(hit[2], 0.0, places=5)
 
+    def test_camera_ik_fk_round_trip_with_offsets(self) -> None:
+        cfg = json.loads(json.dumps(self.config))
+        cfg["geometry"]["camera_pitch_offset_deg"] = 20.0
+        cfg["geometry"]["camera_offset_m"] = [-0.04, 0.03, 0.02]
+        kin = ManipulatorKinematics(cfg)
+
+        targets = [
+            (0.24, 0.0, 0.12, -45.0),
+            (0.26, 0.05, 0.12, -45.0),
+            (0.25, -0.06, 0.14, -40.0),
+        ]
+        for tx, ty, tz, cam_pitch in targets:
+            sol = kin.inverse_kinematics_camera(tx, ty, tz, cam_pitch_deg=cam_pitch)
+            cx, cy, cz = kin.camera_forward_kinematics(
+                sol.base, sol.shoulder, sol.elbow, sol.wrist_pitch
+            )
+            actual_pitch = kin.camera_pitch(sol.shoulder, sol.elbow, sol.wrist_pitch)
+            self.assertAlmostEqual(cx, tx, places=3)
+            self.assertAlmostEqual(cy, ty, places=3)
+            self.assertAlmostEqual(cz, tz, places=3)
+            self.assertAlmostEqual(actual_pitch, cam_pitch, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

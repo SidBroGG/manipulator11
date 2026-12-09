@@ -73,13 +73,13 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                     shoulder_deg = float(angles.get("shoulder", lookout_pose["shoulder"]))
                     elbow_deg = float(angles.get("elbow", lookout_pose["elbow"]))
                     wrist_pitch_deg = float(angles.get("wrist_pitch", lookout_pose["wrist_pitch"]))
-                    cam_origin = kin.forward_kinematics(
+                    cam_origin = kin.camera_forward_kinematics(
                         base_deg,
                         shoulder_deg,
                         elbow_deg,
                         wrist_pitch_deg,
                     )
-                    cam_pitch_deg = 90.0 - shoulder_deg - elbow_deg - wrist_pitch_deg
+                    cam_pitch_deg = kin.camera_pitch(shoulder_deg, elbow_deg, wrist_pitch_deg)
                     gesture = vision.detect_pointing_gesture(
                         frame,
                         camera_origin_xyz=cam_origin,

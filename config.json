@@ -1,9 +1,15 @@
 {
   "geometry": {
     "H_base_m": 0.143,
-    "L1_m": 0.115,
-    "L2_m": 0.118,
-    "L3_m": 0.154
+    "L1_m": 0.135,
+    "L2_m": 0.138,
+    "L3_m": 0.20,
+    "camera_pitch_offset_deg": 0.0,
+    "camera_offset_m": [
+      -0.12,
+      0.0,
+      0.06
+    ]
   },
   "network": {
     "rpi_host": "10.127.199.113",

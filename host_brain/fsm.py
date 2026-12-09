@@ -114,10 +114,10 @@ class ManipulatorFSM:
             self._deliver_open_at = now
 
     def _solve_ik_at_xy(self, px: float, py: float) -> Optional[Dict[str, float]]:
-        """Solve IK at table search height (z=0.12m) across pitch candidates."""
+        """Solve camera-aimed IK at search height (z=0.12m) across pitch candidates."""
         for pitch_deg in (-75.0, -60.0, -45.0):
             try:
-                ik = self.kin.inverse_kinematics(px, py, 0.12, pitch_deg=pitch_deg)
+                ik = self.kin.inverse_kinematics_camera(px, py, 0.12, cam_pitch_deg=pitch_deg)
                 return ik.to_dict()
             except ValueError:
                 continue
@@ -140,7 +140,7 @@ class ManipulatorFSM:
         for cx, cy in candidates:
             for pitch_deg in (-75.0, -60.0, -45.0):
                 try:
-                    ik = self.kin.inverse_kinematics(cx, cy, 0.12, pitch_deg=pitch_deg)
+                    ik = self.kin.inverse_kinematics_camera(cx, cy, 0.12, cam_pitch_deg=pitch_deg)
                     return cx, cy, ik.to_dict()
                 except ValueError as exc:
                     last_exc = exc
@@ -179,8 +179,8 @@ class ManipulatorFSM:
             angles.get("wrist_pitch", self._current_joints.get("wrist_pitch", lookout["wrist_pitch"]))
         )
 
-        cam_origin = self.kin.forward_kinematics(base_deg, shoulder_deg, elbow_deg, wrist_pitch_deg)
-        cam_pitch_deg = 90.0 - shoulder_deg - elbow_deg - wrist_pitch_deg
+        cam_origin = self.kin.camera_forward_kinematics(base_deg, shoulder_deg, elbow_deg, wrist_pitch_deg)
+        cam_pitch_deg = self.kin.camera_pitch(shoulder_deg, elbow_deg, wrist_pitch_deg)
 
         net_cfg = self.config.get("network", {})
         vis_cfg = self.config.get("vision", {})
