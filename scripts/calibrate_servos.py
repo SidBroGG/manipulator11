@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from common import load_config  # noqa: E402
@@ -116,6 +116,50 @@ def _parse_relative_us(cmd: str) -> Optional[int]:
     return None
 
 
+def _parse_degree_command(cmd: str) -> Optional[Tuple[bool, float]]:
+    """Parse degree command like 'deg 45', '45deg', '+10deg', 'deg -5.5', '30d'.
+
+    Returns (is_relative, value_deg) or None if not a degree command.
+    """
+    s = cmd.strip().lower()
+    if s.startswith("deg "):
+        arg = s[4:].strip()
+    elif s.endswith("deg"):
+        arg = s[:-3].strip()
+    elif s.endswith("d"):
+        arg = s[:-1].strip()
+    else:
+        return None
+
+    if not arg:
+        return None
+
+    is_relative = arg[0] in ("+", "-")
+    try:
+        val = float(arg)
+    except ValueError:
+        return None
+
+    if not math.isfinite(val):
+        return None
+    return is_relative, val
+
+
+def _build_degree_targets(
+    active: str,
+    target_angle: float,
+    servos: Dict[str, Dict[str, Any]],
+    shoulder_sync: bool,
+) -> Dict[str, int]:
+    """Build target pulsewidth map from a target angle in degrees."""
+    targets = {active: clamp_us(angle_to_pulsewidth(target_angle, servos[active]))}
+    if shoulder_sync and active in ("shoulder_a", "shoulder_b"):
+        pair = "shoulder_b" if active == "shoulder_a" else "shoulder_a"
+        if pair in servos:
+            targets[pair] = clamp_us(angle_to_pulsewidth(target_angle, servos[pair]))
+    return targets
+
+
 def _build_servo_targets(
     active: str,
     target_val: int,
@@ -194,16 +238,17 @@ def calibrate(
     print("=== Safe Smooth Servo Calibration (Active PWM Hold Enabled) ===")
     print("Servos:", ", ".join(names))
     print(
-        "Commands: <name> | shoulder | +N / -N | <us_value> | min | mid | max | park | "
-        "speed <us/s> | sync | set_min | set_max | set_park | save | quit"
+        "Commands: <name> | shoulder | +N / -N | <us_value> | deg <angle> / <angle>deg | "
+        "min | mid | max | park | speed <us/s> | sync | set_min | set_max | set_park | save | quit"
     )
 
     try:
         while True:
             cfg = servos[active]
+            cur_deg = pulsewidth_to_angle(current_us[active], cfg)
             sync_tag = " [SYNC]" if (shoulder_sync and active.startswith("shoulder_")) else ""
             prompt = (
-                f"[{active}{sync_tag} GPIO={cfg['gpio']} cur={current_us[active]}us "
+                f"[{active}{sync_tag} GPIO={cfg['gpio']} cur={current_us[active]}us ({cur_deg:g}deg) "
                 f"min={cfg['us_min']} max={cfg['us_max']} spd={int(speed)}us/s]> "
             )
             try:
@@ -227,8 +272,14 @@ def calibrate(
                 continue
 
             rel = _parse_relative_us(cmd)
+            deg_cmd = _parse_degree_command(cmd)
             if rel is not None:
                 targets = _build_servo_targets(active, current_us[active] + rel, servos, current_us, shoulder_sync)
+                _move_with_shoulder_hold(targets)
+            elif deg_cmd is not None:
+                is_rel, deg_val = deg_cmd
+                target_deg = (pulsewidth_to_angle(current_us[active], cfg) + deg_val) if is_rel else deg_val
+                targets = _build_degree_targets(active, target_deg, servos, shoulder_sync)
                 _move_with_shoulder_hold(targets)
             elif cmd.isdigit():
                 targets = _build_servo_targets(active, int(cmd), servos, current_us, shoulder_sync)

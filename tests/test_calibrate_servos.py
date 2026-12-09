@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 from rpi_client.actuators import MockPigpio, angle_to_pulsewidth, pulsewidth_to_angle
 from scripts.calibrate_servos import (
+    _build_degree_targets,
     _build_servo_targets,
+    _parse_degree_command,
     calibrate,
     park_targets_us,
     smooth_move_servos,
@@ -229,6 +231,51 @@ class TestCalibrateServos(unittest.TestCase):
         self.assertIn(0, writes_b[1:-1])
         # Ends at 0 on shutdown
         self.assertEqual(writes_b[-1], 0)
+
+    def test_parse_degree_command(self) -> None:
+        self.assertEqual(_parse_degree_command("deg 45"), (False, 45.0))
+        self.assertEqual(_parse_degree_command("45deg"), (False, 45.0))
+        self.assertEqual(_parse_degree_command("36.4 deg"), (False, 36.4))
+        self.assertEqual(_parse_degree_command("30d"), (False, 30.0))
+        self.assertEqual(_parse_degree_command("deg +10"), (True, 10.0))
+        self.assertEqual(_parse_degree_command("-5.5deg"), (True, -5.5))
+        self.assertEqual(_parse_degree_command("+2.5d"), (True, 2.5))
+
+        self.assertIsNone(_parse_degree_command("deg"))
+        self.assertIsNone(_parse_degree_command("mid"))
+        self.assertIsNone(_parse_degree_command("1500"))
+        self.assertIsNone(_parse_degree_command("deg nan"))
+        self.assertIsNone(_parse_degree_command("infdeg"))
+
+    def test_build_degree_targets_shoulder_sync(self) -> None:
+        servos = self.config["servos"]
+        synced = _build_degree_targets("shoulder_a", 45.0, servos, shoulder_sync=True)
+        self.assertEqual(synced["shoulder_a"], angle_to_pulsewidth(45.0, servos["shoulder_a"]))
+        self.assertEqual(synced["shoulder_b"], angle_to_pulsewidth(45.0, servos["shoulder_b"]))
+
+        unsynced = _build_degree_targets("shoulder_a", 45.0, servos, shoulder_sync=False)
+        self.assertEqual(list(unsynced.keys()), ["shoulder_a"])
+        self.assertEqual(unsynced["shoulder_a"], angle_to_pulsewidth(45.0, servos["shoulder_a"]))
+
+    def test_calibrate_interactive_degree_commands(self) -> None:
+        commands = iter(["elbow", "deg 45", "+15deg", "shoulder", "30d", "quit"])
+        mock_pi = RecordingMockPigpio()
+        servos = self.config["servos"]
+        gpio_elbow = int(servos["elbow"]["gpio"])
+        gpio_a = int(servos["shoulder_a"]["gpio"])
+        gpio_b = int(servos["shoulder_b"]["gpio"])
+
+        with (
+            patch("scripts.calibrate_servos.MockPigpio", return_value=mock_pi),
+            patch("builtins.input", side_effect=lambda _prompt="": next(commands)),
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            calibrate(str(CONFIG_PATH), mock=True, speed_us_s=400.0)
+
+        self.assertIn(angle_to_pulsewidth(45.0, servos["elbow"]), mock_pi.history[gpio_elbow])
+        self.assertIn(angle_to_pulsewidth(60.0, servos["elbow"]), mock_pi.history[gpio_elbow])
+        self.assertIn(angle_to_pulsewidth(30.0, servos["shoulder_a"]), mock_pi.history[gpio_a])
+        self.assertIn(angle_to_pulsewidth(30.0, servos["shoulder_b"]), mock_pi.history[gpio_b])
 
 
 if __name__ == "__main__":
