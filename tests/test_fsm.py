@@ -496,4 +496,71 @@ def test_slew_search_reverses_at_workspace_limit_and_times_out_to_lookout() -> N
     assert cmd_timeout == {"cmd": "move_pose", "pose": "LOOKOUT"}
 
 
+def test_detect_pointing_gesture_clamps_far_away_hit_to_hand_bearing() -> None:
+    import math
+    import numpy as np
+
+    cfg = _load_config()
+    cfg["vision"]["gesture_confirm_frames"] = 1
+    vision = VisionPipeline(cfg, mock=True)
+
+    tx_scale = 2.0 * math.tan(math.radians(vision.hfov_deg) / 2.0)
+    ty_scale = 2.0 * math.tan(math.radians(vision.vfov_deg) / 2.0)
+    z_c = 0.50
+
+    lm = [SimpleNamespace(x=0.5, y=0.5, z=0.0) for _ in range(21)]
+    wlm = [SimpleNamespace(x=0.0, y=0.0, z=0.0) for _ in range(21)]
+    wlm[0] = SimpleNamespace(x=0.0, y=-0.09, z=0.0)
+    lm[0] = SimpleNamespace(x=0.5, y=0.5 + (-0.09 / z_c) / ty_scale, z=0.0)
+    wlm[9] = SimpleNamespace(x=-0.03, y=0.0, z=0.0)
+    lm[9] = SimpleNamespace(x=0.5 + (-0.03 / z_c) / tx_scale, y=0.5, z=0.0)
+    wlm[17] = SimpleNamespace(x=-0.06, y=0.02, z=0.0)
+    lm[17] = SimpleNamespace(x=0.5 + (-0.06 / z_c) / tx_scale, y=0.5 + (0.02 / z_c) / ty_scale, z=0.0)
+
+    # Finger points right and down AND away from camera (+dz_cam)
+    dx, dy, dz = 0.04, 0.05, 0.04
+    wlm[5] = SimpleNamespace(x=0.0, y=0.0, z=0.0)
+    wlm[6] = SimpleNamespace(x=dx * 0.5, y=dy * 0.5, z=dz * 0.5)
+    wlm[8] = SimpleNamespace(x=dx, y=dy, z=dz)
+    for idx, f in ((6, 0.5), (8, 1.0)):
+        zc_i = z_c + dz * f
+        lm[idx] = SimpleNamespace(
+            x=0.5 + ((dx * f) / zc_i) / tx_scale,
+            y=0.5 + ((dy * f) / zc_i) / ty_scale,
+            z=dz * f,
+        )
+
+    for mcp_i, pip_i, tip_i in ((9, 10, 12), (13, 14, 16), (17, 18, 20)):
+        lm[pip_i] = SimpleNamespace(x=lm[mcp_i].x, y=lm[mcp_i].y + 0.04, z=0.0)
+        lm[tip_i] = SimpleNamespace(x=lm[mcp_i].x, y=lm[mcp_i].y - 0.02, z=0.0)
+
+    vision._mp = SimpleNamespace(
+        Image=lambda image_format, data: data,
+        ImageFormat=SimpleNamespace(SRGB="SRGB"),
+    )
+    vision._hand_landmarker = SimpleNamespace(
+        detect_for_video=lambda img, ts: SimpleNamespace(
+            hand_landmarks=[lm],
+            hand_world_landmarks=[wlm],
+        )
+    )
+
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    res = vision.detect_pointing_gesture(
+        frame,
+        camera_origin_xyz=(0.18, 0.22, 0.32),
+        base_deg=50.0,
+        camera_pitch_deg=-3.0,
+    )
+    assert res is not None
+    hx, hy, hz = res.table_target_xyz
+    assert hz == 0.0
+    assert abs(math.hypot(hx, hy) - 0.24) < 1e-6
+    assert res.target_base_deg is not None
+    # Hand is centered at base=50 deg and points right (+dx_cam) -> base decreases slightly (~40 deg), not to 0 deg
+    assert 30.0 < res.target_base_deg < 50.0
+    assert res.cam_ray_xyz is not None
+
+
+
 

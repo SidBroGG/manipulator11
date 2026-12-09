@@ -33,6 +33,8 @@ class PointingGestureResult:
     palm_deliver_xyz: Tuple[float, float, float]
     confidence: float
     ray_dir_xyz: Optional[Tuple[float, float, float]] = None
+    cam_ray_xyz: Optional[Tuple[float, float, float]] = None
+    target_base_deg: Optional[float] = None
 
 
 @dataclass
@@ -125,6 +127,8 @@ class VisionPipeline:
         self._last_hand_landmarks: Optional[list[Tuple[float, float]]] = None
         self._last_gesture_hit: Optional[Tuple[float, float, float]] = None
         self._last_gesture_status: str = ""
+        self._last_cam_ray: Optional[Tuple[float, float, float]] = None
+        self._last_target_base_deg: Optional[float] = None
 
         if not mock:
             self._init_mediapipe(vis_cfg.get("hand_landmarker_model", "models/hand_landmarker.task"))
@@ -190,6 +194,8 @@ class VisionPipeline:
         self._last_hand_landmarks = None
         self._last_gesture_hit = None
         self._last_gesture_status = ""
+        self._last_cam_ray = None
+        self._last_target_base_deg = None
         if self._hand_landmarker is None or cv2 is None:
             self._gesture_streak = 0
             return None
@@ -273,6 +279,10 @@ class VisionPipeline:
             return None
         ray_dir /= norm
 
+        cam_norm = math.sqrt(dx_cam * dx_cam + dy_cam * dy_cam + dz_cam * dz_cam)
+        if cam_norm > 1e-6:
+            self._last_cam_ray = (dx_cam / cam_norm, dy_cam / cam_norm, dz_cam / cam_norm)
+
         u_mcp = (float(mcp.x) - 0.5) * tx_scale
         v_mcp = (float(mcp.y) - 0.5) * ty_scale
         cam_origin = np.array(camera_origin_xyz, dtype=float)
@@ -288,6 +298,31 @@ class VisionPipeline:
             self._last_gesture_status = "ray_missed"
             return None
 
+        raw_hit = hit
+        r_hit = math.hypot(hit[0], hit[1])
+        if r_hit > 0.55:
+            # Monocular Z from hand_world_landmarks can point away from the camera, sending the
+            # Z=0 intersection far past the workspace and skewing the base angle. Fall back to
+            # the hand's bearing in the camera frame + 2D finger lead at workspace radius 0.24 m.
+            stepper_cfg = self.config.get("stepper", {})
+            min_base = float(stepper_cfg.get("min_angle_deg", -90.0))
+            max_base = float(stepper_cfg.get("max_angle_deg", 90.0))
+            dx_2d_norm = dx_cam / max(1e-6, math.hypot(dx_cam, dy_cam))
+            hand_bearing_deg = base_deg - math.degrees(math.atan(u_mcp))
+            lead_deg = -dx_2d_norm * 15.0
+            proj_base_deg = max(min_base, min(max_base, hand_bearing_deg + lead_deg))
+            proj_rad = math.radians(proj_base_deg)
+            r_ws = 0.24
+            hit = (r_ws * math.cos(proj_rad), r_ws * math.sin(proj_rad), 0.0)
+            # Aim ray inward/along table toward projected target so SLEW_SEARCH sweeps valid IK
+            inward = np.array([hit[0] - finger_origin[0], hit[1] - finger_origin[1], -finger_origin[2]], dtype=float)
+            in_norm = np.linalg.norm(inward)
+            if in_norm > 1e-6:
+                ray_dir = inward / in_norm
+
+        target_base_deg = math.degrees(math.atan2(hit[1], hit[0]))
+        self._last_target_base_deg = target_base_deg
+
         self._gesture_streak += 1
         self._last_gesture_hit = hit
         if self._gesture_streak < self._gesture_confirm_frames:
@@ -296,6 +331,27 @@ class VisionPipeline:
 
         self._last_gesture_status = "hit"
         self._gesture_streak = 0
+        logger.info(
+            "Pointing gesture confirmed: base=%.1f cam_pitch=%.1f z_cam=%.2fm origin=(%.3f,%.3f,%.3f) "
+            "cam_ray=%s ray=(%.3f,%.3f,%.3f) raw_hit=(%.3f,%.3f,%.3f) hit=(%.3f,%.3f,%.3f) target_base=%.1f",
+            base_deg,
+            camera_pitch_deg,
+            z_cam_dist,
+            finger_origin[0],
+            finger_origin[1],
+            finger_origin[2],
+            tuple(round(v, 2) for v in self._last_cam_ray) if self._last_cam_ray else None,
+            ray_dir[0],
+            ray_dir[1],
+            ray_dir[2],
+            raw_hit[0],
+            raw_hit[1],
+            raw_hit[2],
+            hit[0],
+            hit[1],
+            hit[2],
+            target_base_deg,
+        )
 
         local_dx = 0.05
         local_dy = -(float(wrist.x) - 0.5) * 0.3
@@ -309,6 +365,8 @@ class VisionPipeline:
             palm_deliver_xyz=palm_xyz,
             confidence=0.9,
             ray_dir_xyz=(float(ray_dir[0]), float(ray_dir[1]), float(ray_dir[2])),
+            cam_ray_xyz=self._last_cam_ray,
+            target_base_deg=target_base_deg,
         )
 
     def _is_person_box(self, box: Any, names: Any) -> bool:
@@ -445,7 +503,13 @@ class VisionPipeline:
         hit = gesture.table_target_xyz if gesture is not None else self._last_gesture_hit
         if hit is not None:
             color = (0, 255, 0)
-            label = f"GESTURE: ({hit[0]:.2f}, {hit[1]:.2f})m"
+            target_b = (
+                gesture.target_base_deg
+                if (gesture is not None and gesture.target_base_deg is not None)
+                else self._last_target_base_deg
+            )
+            base_str = f" b={target_b:.1f}deg" if target_b is not None else ""
+            label = f"GESTURE: ({hit[0]:.2f}, {hit[1]:.2f})m{base_str}"
         elif self._last_gesture_status == "ray_missed":
             color = (0, 80, 255)
             label = "POINTING: ray missed table"
@@ -465,6 +529,14 @@ class VisionPipeline:
         cv2.arrowedLine(bgr_frame, mcp_pt, ext_pt, color, 2, cv2.LINE_AA, tipLength=0.25)
 
         cv2.putText(bgr_frame, label, (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+        cam_ray = (
+            gesture.cam_ray_xyz
+            if (gesture is not None and gesture.cam_ray_xyz is not None)
+            else self._last_cam_ray
+        )
+        if cam_ray is not None:
+            ray_label = f"CAM_RAY: ({cam_ray[0]:+.2f}, {cam_ray[1]:+.2f}, {cam_ray[2]:+.2f})"
+            cv2.putText(bgr_frame, ray_label, (10, 76), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
 
     def close(self) -> None:
         if self._hand_landmarker is not None:

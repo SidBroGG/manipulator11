@@ -84,6 +84,7 @@ class ManipulatorFSM:
         self._slew_offset_m: float = 0.0
         self._slew_dir: float = 1.0
         self._slew_anchor: Optional[Tuple[float, float]] = None
+        self._last_slew_log_at: float = 0.0
 
     def transition(self, new_state: ArmState) -> None:
         logger.info("FSM: %s -> %s", self.state.name, new_state.name)
@@ -101,6 +102,7 @@ class ManipulatorFSM:
             self._slew_offset_m = 0.0
             self._slew_dir = 1.0
             self._slew_anchor = None
+            self._last_slew_log_at = 0.0
         elif new_state == ArmState.VISUAL_SERVO:
             self._last_detection_at = now
         elif new_state == ArmState.LASER_GRASP:
@@ -194,6 +196,11 @@ class ManipulatorFSM:
                 self.target_table_xyz = gesture.table_target_xyz
                 self.target_ray_dir = gesture.ray_dir_xyz
                 self.deliver_palm_xyz = gesture.palm_deliver_xyz
+                logger.info(
+                    "SLEW_SEARCH target: table_xyz=%s ray_dir=%s",
+                    tuple(round(v, 3) for v in self.target_table_xyz),
+                    tuple(round(v, 3) for v in self.target_ray_dir) if self.target_ray_dir else None,
+                )
                 self.transition(ArmState.SLEW_SEARCH)
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
@@ -272,10 +279,27 @@ class ManipulatorFSM:
                     return {"cmd": "move_pose", "pose": "LOOKOUT"}
                 self._slew_anchor = (ax, ay)
                 self._current_joints = joints
+                ray_xy = self._slew_ray_unit_xy()
+                logger.info(
+                    "SLEW_SEARCH anchor=(%.3f, %.3f) from target=(%.3f, %.3f), ray_xy=%s, "
+                    "joints=(base=%.1f, sh=%.1f, el=%.1f, wp=%.1f)",
+                    ax,
+                    ay,
+                    tx,
+                    ty,
+                    tuple(round(v, 3) for v in ray_xy) if ray_xy else None,
+                    joints["base"],
+                    joints["shoulder"],
+                    joints["elbow"],
+                    joints["wrist_pitch"],
+                )
             else:
                 ax, ay = self._slew_anchor
                 dt = min(0.2, max(0.0, now - self._last_slew_tick))
                 ray_xy = self._slew_ray_unit_xy()
+                if ray_xy is None and (now - self._last_slew_log_at) >= 0.4:
+                    logger.warning("SLEW_SEARCH stationary: target_ray_dir=%s has zero XY projection", self.target_ray_dir)
+                    self._last_slew_log_at = now
                 if ray_xy is not None and dt > 0.0:
                     ux, uy = ray_xy
                     s_next = self._slew_offset_m + self._slew_dir * self._slew_search_speed_m_s * dt
@@ -286,17 +310,46 @@ class ManipulatorFSM:
                         s_next = -self._slew_search_range_m
                         self._slew_dir = 1.0
 
-                    joints = self._solve_ik_at_xy(ax + s_next * ux, ay + s_next * uy)
+                    px, py = ax + s_next * ux, ay + s_next * uy
+                    joints = self._solve_ik_at_xy(px, py)
                     if joints is not None:
                         self._slew_offset_m = s_next
                         self._current_joints = joints
                     else:
+                        logger.info(
+                            "SLEW_SEARCH IK miss at xy=(%.3f, %.3f) s=%.3f; reversing dir %.0f -> %.0f",
+                            px,
+                            py,
+                            s_next,
+                            self._slew_dir,
+                            -self._slew_dir,
+                        )
                         self._slew_dir = -self._slew_dir
 
             self._last_slew_tick = now
             self._current_joints["gripper"] = float(self.poses["LOOKOUT"]["gripper"])
 
             elapsed = now - self._state_entered_at
+            if (now - self._last_slew_log_at) >= 0.4:
+                self._last_slew_log_at = now
+                det_str = (
+                    f"{detection.label}@({detection.error_px[0]:.0f},{detection.error_px[1]:.0f})"
+                    if detection is not None
+                    else "none"
+                )
+                logger.info(
+                    "SLEW_SEARCH tick: s=%.3f/%.3f dir=%.0f joints=(base=%.1f, sh=%.1f, el=%.1f, wp=%.1f) "
+                    "det=%s elapsed=%.2fs",
+                    self._slew_offset_m,
+                    self._slew_search_range_m,
+                    self._slew_dir,
+                    self._current_joints["base"],
+                    self._current_joints["shoulder"],
+                    self._current_joints["elbow"],
+                    self._current_joints["wrist_pitch"],
+                    det_str,
+                    elapsed,
+                )
             if detection is not None and elapsed > self._slew_search_settle_s:
                 self.transition(ArmState.VISUAL_SERVO)
             elif elapsed > self._slew_search_timeout_s:
