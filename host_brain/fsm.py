@@ -77,13 +77,14 @@ class ManipulatorFSM:
         self._deliver_step: int = 0
         self._deliver_open_at: float = 0.0
         self._slew_search_speed_m_s = float(vis_cfg.get("slew_search_speed_m_s", 0.08))
-        self._slew_search_range_m = float(vis_cfg.get("slew_search_range_m", 0.12))
+        self._slew_search_range_m = float(vis_cfg.get("slew_search_range_m", 1.0))
         self._slew_search_timeout_s = float(vis_cfg.get("slew_search_timeout_s", 5.0))
         self._slew_search_settle_s = float(vis_cfg.get("slew_search_settle_s", 0.4))
         self._last_slew_tick: float = time.monotonic()
         self._slew_offset_m: float = 0.0
         self._slew_dir: float = 1.0
         self._slew_anchor: Optional[Tuple[float, float]] = None
+        self._slew_workspace_hits: int = 0
         self._last_slew_log_at: float = 0.0
 
     def transition(self, new_state: ArmState) -> None:
@@ -102,6 +103,7 @@ class ManipulatorFSM:
             self._slew_offset_m = 0.0
             self._slew_dir = 1.0
             self._slew_anchor = None
+            self._slew_workspace_hits = 0
             self._last_slew_log_at = 0.0
         elif new_state == ArmState.VISUAL_SERVO:
             self._last_detection_at = now
@@ -159,6 +161,77 @@ class ManipulatorFSM:
         if norm <= 1e-4:
             return None
         return (rx / norm, ry / norm)
+
+    def _project_detection_to_table_xy(
+        self,
+        telemetry: Dict[str, Any],
+        detection: ObjectDetection,
+    ) -> Optional[Tuple[float, float]]:
+        """Project a detected object's table contact point onto Z=0 using current camera pose."""
+        angles = telemetry.get("state", {}).get("angles", {})
+        if not isinstance(angles, dict):
+            angles = {}
+        lookout = self.poses["LOOKOUT"]
+        base_deg = float(angles.get("base", self._current_joints.get("base", lookout["base"])))
+        shoulder_deg = float(angles.get("shoulder", self._current_joints.get("shoulder", lookout["shoulder"])))
+        elbow_deg = float(angles.get("elbow", self._current_joints.get("elbow", lookout["elbow"])))
+        wrist_pitch_deg = float(
+            angles.get("wrist_pitch", self._current_joints.get("wrist_pitch", lookout["wrist_pitch"]))
+        )
+
+        cam_origin = self.kin.forward_kinematics(base_deg, shoulder_deg, elbow_deg, wrist_pitch_deg)
+        cam_pitch_deg = 90.0 - shoulder_deg - elbow_deg - wrist_pitch_deg
+
+        net_cfg = self.config.get("network", {})
+        vis_cfg = self.config.get("vision", {})
+        width = max(1.0, float(net_cfg.get("video_width", 640)))
+        height = max(1.0, float(net_cfg.get("video_height", 480)))
+        hfov_deg = float(vis_cfg.get("camera_hfov_deg", 54.0))
+        vfov_deg = float(vis_cfg.get("camera_vfov_deg", 41.0))
+
+        tx_scale = 2.0 * math.tan(math.radians(hfov_deg) / 2.0)
+        ty_scale = 2.0 * math.tan(math.radians(vfov_deg) / 2.0)
+
+        # Use bottom-center of bounding box (table contact) when available, else centroid
+        px_x = float(detection.cx)
+        px_y = float(detection.bbox[3]) if detection.bbox[3] > 0 else float(detection.cy)
+        u = (px_x / width - 0.5) * tx_scale
+        v = (px_y / height - 0.5) * ty_scale
+
+        b = math.radians(base_deg)
+        a3 = math.radians(cam_pitch_deg)
+        cb, sb = math.cos(b), math.sin(b)
+        ca, sa = math.cos(a3), math.sin(a3)
+
+        dx = u * sb + v * (sa * cb) + (ca * cb)
+        dy = u * (-cb) + v * (sa * sb) + (ca * sb)
+        dz = v * (-ca) + sa
+        if dz >= -1e-4 or cam_origin[2] <= 0.0:
+            return None
+
+        t = -cam_origin[2] / dz
+        if t < 0.02 or t > 5.0:
+            return None
+        return (cam_origin[0] + t * dx, cam_origin[1] + t * dy)
+
+    def is_detection_reachable(
+        self,
+        telemetry: Dict[str, Any],
+        detection: Optional[ObjectDetection],
+    ) -> bool:
+        """Return True if the detected object's estimated table position is within IK reach."""
+        if detection is None:
+            return False
+        table_xy = self._project_detection_to_table_xy(telemetry, detection)
+        if table_xy is None:
+            return False
+        for pitch_deg in (-75.0, -60.0, -45.0, -30.0):
+            try:
+                self.kin.inverse_kinematics(table_xy[0], table_xy[1], 0.12, pitch_deg=pitch_deg)
+                return True
+            except ValueError:
+                continue
+        return False
 
     @staticmethod
     def _angles_reached(
@@ -303,39 +376,60 @@ class ManipulatorFSM:
                 if ray_xy is not None and dt > 0.0:
                     ux, uy = ray_xy
                     s_next = self._slew_offset_m + self._slew_dir * self._slew_search_speed_m_s * dt
+                    hit_limit = False
                     if s_next >= self._slew_search_range_m:
                         s_next = self._slew_search_range_m
-                        self._slew_dir = -1.0
+                        hit_limit = True
                     elif s_next <= -self._slew_search_range_m:
                         s_next = -self._slew_search_range_m
-                        self._slew_dir = 1.0
+                        hit_limit = True
 
                     px, py = ax + s_next * ux, ay + s_next * uy
                     joints = self._solve_ik_at_xy(px, py)
-                    if joints is not None:
+                    if joints is not None and not hit_limit:
                         self._slew_offset_m = s_next
                         self._current_joints = joints
                     else:
+                        if joints is not None:
+                            self._slew_offset_m = s_next
+                            self._current_joints = joints
+                        self._slew_workspace_hits += 1
                         logger.info(
-                            "SLEW_SEARCH IK miss at xy=(%.3f, %.3f) s=%.3f; reversing dir %.0f -> %.0f",
+                            "SLEW_SEARCH workspace limit #%d at xy=(%.3f, %.3f) s=%.3f; dir %.0f -> %.0f",
+                            self._slew_workspace_hits,
                             px,
                             py,
                             s_next,
                             self._slew_dir,
                             -self._slew_dir,
                         )
+                        if self._slew_workspace_hits >= 2:
+                            logger.info("SLEW_SEARCH reached workspace limits on both ends; returning to LOOKOUT.")
+                            self.target_table_xyz = None
+                            self.target_ray_dir = None
+                            self.deliver_palm_xyz = None
+                            self.transition(ArmState.LOOKOUT)
+                            return {"cmd": "move_pose", "pose": "LOOKOUT"}
                         self._slew_dir = -self._slew_dir
 
             self._last_slew_tick = now
             self._current_joints["gripper"] = float(self.poses["LOOKOUT"]["gripper"])
 
+            reachable_detection = (
+                detection
+                if (detection is not None and self.is_detection_reachable(telemetry, detection))
+                else None
+            )
+            if detection is not None and reachable_detection is None and (now - self._last_slew_log_at) >= 0.4:
+                logger.info("SLEW_SEARCH ignoring unreachable %s; continuing along ray.", detection.label)
+
             elapsed = now - self._state_entered_at
             if (now - self._last_slew_log_at) >= 0.4:
                 self._last_slew_log_at = now
                 det_str = (
-                    f"{detection.label}@({detection.error_px[0]:.0f},{detection.error_px[1]:.0f})"
-                    if detection is not None
-                    else "none"
+                    f"{reachable_detection.label}@({reachable_detection.error_px[0]:.0f},{reachable_detection.error_px[1]:.0f})"
+                    if reachable_detection is not None
+                    else ("ignored_unreachable" if detection is not None else "none")
                 )
                 logger.info(
                     "SLEW_SEARCH tick: s=%.3f/%.3f dir=%.0f joints=(base=%.1f, sh=%.1f, el=%.1f, wp=%.1f) "
@@ -350,7 +444,7 @@ class ManipulatorFSM:
                     det_str,
                     elapsed,
                 )
-            if detection is not None and elapsed > self._slew_search_settle_s:
+            if reachable_detection is not None and elapsed > self._slew_search_settle_s:
                 self.transition(ArmState.VISUAL_SERVO)
             elif elapsed > self._slew_search_timeout_s:
                 logger.warning("SLEW_SEARCH timed out without object detection; returning to LOOKOUT.")
@@ -363,9 +457,14 @@ class ManipulatorFSM:
 
         if self.state == ArmState.VISUAL_SERVO:
             now = time.monotonic()
-            if detection is not None:
+            reachable_detection = (
+                detection
+                if (detection is not None and self.is_detection_reachable(telemetry, detection))
+                else None
+            )
+            if reachable_detection is not None:
                 self._last_detection_at = now
-                ex, ey = detection.error_px
+                ex, ey = reachable_detection.error_px
                 deadband_px = 12.0
                 if abs(ex) < deadband_px and abs(ey) < deadband_px:
                     self.transition(ArmState.LASER_GRASP)

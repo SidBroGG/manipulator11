@@ -379,10 +379,11 @@ class VisionPipeline:
             return str(names.get(cls_id, "")).strip().lower() == "person"
         return cls_id == 0
 
-    def detect_target_object(self, bgr_frame: np.ndarray) -> Optional[ObjectDetection]:
-        """Detect graspable object using YOLO26n (excluding 'person') or OpenCV fallback."""
+    def detect_target_objects(self, bgr_frame: np.ndarray) -> list[ObjectDetection]:
+        """Detect all candidate graspable objects using YOLO26n (excluding 'person') or OpenCV fallback."""
         target_x = self.width / 2.0 + float(self.laser_offset_px[0])
         target_y = self.height / 2.0 + float(self.laser_offset_px[1])
+        detections: list[ObjectDetection] = []
 
         if self._yolo is not None:
             results = self._yolo.predict(
@@ -398,37 +399,46 @@ class VisionPipeline:
                         continue
                     x1, y1, x2, y2 = [int(v) for v in box.xyxy[0].tolist()]
                     cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
-                    return ObjectDetection(
-                        cx=cx,
-                        cy=cy,
-                        bbox=(x1, y1, x2, y2),
-                        error_px=(cx - target_x, cy - target_y),
-                        label="yolo_obj",
+                    detections.append(
+                        ObjectDetection(
+                            cx=cx,
+                            cy=cy,
+                            bbox=(x1, y1, x2, y2),
+                            error_px=(cx - target_x, cy - target_y),
+                            label="yolo_obj",
+                        )
                     )
-            return None
+            return detections
 
         if cv2 is None:
-            return None
-        # OpenCV fallback: detect largest saturated/colored contour (e.g., red/blue/green object on table)
+            return detections
+        # OpenCV fallback: detect saturated/colored contours sorted by area descending
         hsv = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, np.array([0, 70, 50]), np.array([180, 255, 255]))
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
-            return None
+            return detections
 
-        largest = max(contours, key=cv2.contourArea)
-        if cv2.contourArea(largest) < 250:
-            return None
+        for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+            if cv2.contourArea(contour) < 250:
+                break
+            x, y, w, h = cv2.boundingRect(contour)
+            cx, cy = x + w / 2.0, y + h / 2.0
+            detections.append(
+                ObjectDetection(
+                    cx=cx,
+                    cy=cy,
+                    bbox=(x, y, x + w, y + h),
+                    error_px=(cx - target_x, cy - target_y),
+                    label="cv_obj",
+                )
+            )
+        return detections
 
-        x, y, w, h = cv2.boundingRect(largest)
-        cx, cy = x + w / 2.0, y + h / 2.0
-        return ObjectDetection(
-            cx=cx,
-            cy=cy,
-            bbox=(x, y, x + w, y + h),
-            error_px=(cx - target_x, cy - target_y),
-            label="cv_obj",
-        )
+    def detect_target_object(self, bgr_frame: np.ndarray) -> Optional[ObjectDetection]:
+        """Detect graspable object using YOLO26n (excluding 'person') or OpenCV fallback."""
+        detections = self.detect_target_objects(bgr_frame)
+        return detections[0] if detections else None
 
     def detect_person(self, bgr_frame: np.ndarray) -> Optional[ObjectDetection]:
         """Detect the most prominent person in the frame and return pixel error to frame center."""

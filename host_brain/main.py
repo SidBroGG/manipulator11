@@ -91,7 +91,11 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                         person_detection = vision.detect_person(frame)
                     lookout_frame_idx += 1
                 elif fsm.state in (ArmState.SLEW_SEARCH, ArmState.VISUAL_SERVO):
-                    detection = vision.detect_target_object(frame)
+                    candidates = vision.detect_target_objects(frame)
+                    detection = next(
+                        (det for det in candidates if fsm.is_detection_reachable(telemetry, det)),
+                        None,
+                    )
 
             if mock and not mock_triggered and fsm.state == ArmState.LOOKOUT:
                 gesture = PointingGestureResult(

@@ -562,5 +562,122 @@ def test_detect_pointing_gesture_clamps_far_away_hit_to_hand_bearing() -> None:
     assert res.cam_ray_xyz is not None
 
 
+def test_slew_search_ignores_unreachable_objects_and_continues_along_ray() -> None:
+    cfg = _load_config()
+    kin = ManipulatorKinematics(cfg)
+    fsm = ManipulatorFSM(cfg, kin)
+
+    # Pointing ray starts at (0.26, 0.0) and points along +X (pitch=-60 deg, so cy=20 projects >0.39m, out of reach)
+    gesture = PointingGestureResult(
+        table_target_xyz=(0.26, 0.0, 0.0),
+        palm_deliver_xyz=(0.18, -0.08, 0.18),
+        confidence=0.95,
+        ray_dir_xyz=(0.9, 0.0, -0.43589),
+    )
+    fsm.step({"distance_mm": 200.0}, gesture, None, hand_detected=True)
+    cmd0 = fsm.step({"distance_mm": 200.0}, None, None)
+    assert cmd0["cmd"] == "set_joints"
+
+    # Unreachable object near top of frame (projects beyond IK reach)
+    far_det = ObjectDetection(cx=320.0, cy=20.0, bbox=(300, 5, 340, 35), error_px=(0.0, -232.0))
+    fsm._state_entered_at -= 0.6
+    for _ in range(4):
+        fsm._last_slew_tick -= 0.1
+        cmd = fsm.step({"distance_mm": 200.0}, None, far_det)
+        # Must stay in SLEW_SEARCH and keep advancing along +X
+        assert fsm.state == ArmState.SLEW_SEARCH
+    assert fsm._slew_offset_m > 0.02
+
+    # Once a reachable object appears lower in frame (table hit inside reach), transitions to VISUAL_SERVO
+    near_det = ObjectDetection(cx=320.0, cy=440.0, bbox=(300, 420, 340, 460), error_px=(0.0, 188.0))
+    fsm._last_slew_tick -= 0.05
+    fsm.step({"distance_mm": 200.0}, None, near_det)
+    assert fsm.state == ArmState.VISUAL_SERVO
+
+
+def test_slew_search_sweeps_full_reachable_zone_beyond_12cm_and_exits_at_both_limits() -> None:
+    cfg = _load_config()
+    kin = ManipulatorKinematics(cfg)
+    fsm = ManipulatorFSM(cfg, kin)
+
+    # Start near inner limit (0.17, 0.0) pointing radially outward (+X): reachable zone extends ~0.19m (> 0.12m)
+    gesture = PointingGestureResult(
+        table_target_xyz=(0.17, 0.0, 0.0),
+        palm_deliver_xyz=(0.18, -0.08, 0.18),
+        confidence=0.95,
+        ray_dir_xyz=(0.9, 0.0, -0.43589),
+    )
+    fsm.step({"distance_mm": 200.0}, gesture, None, hand_detected=True)
+    fsm.step({"distance_mm": 200.0}, None, None)
+
+    max_offset = 0.0
+    for _ in range(30):
+        fsm._last_slew_tick -= 0.15
+        fsm.step({"distance_mm": 200.0}, None, None)
+        max_offset = max(max_offset, fsm._slew_offset_m)
+        if fsm._slew_dir < 0:
+            break
+    # Must sweep past the old 0.12m cap to the actual IK workspace limit
+    assert max_offset > 0.12
+    assert fsm._slew_dir == -1.0
+
+    # Continue sweeping backward until hitting the inner workspace limit -> returns to LOOKOUT
+    for _ in range(40):
+        fsm._last_slew_tick -= 0.15
+        cmd = fsm.step({"distance_mm": 200.0}, None, None)
+        if fsm.state == ArmState.LOOKOUT:
+            assert cmd == {"cmd": "move_pose", "pose": "LOOKOUT"}
+            break
+    assert fsm.state == ArmState.LOOKOUT
+
+
+def test_detect_target_objects_allows_skipping_unreachable_for_reachable() -> None:
+    import numpy as np
+
+    cfg = _load_config()
+    kin = ManipulatorKinematics(cfg)
+    fsm = ManipulatorFSM(cfg, kin)
+    vision = VisionPipeline(cfg, mock=True)
+
+    class _FakeTensor:
+        def __init__(self, coords: list[int]) -> None:
+            self._coords = coords
+
+        def tolist(self) -> list[int]:
+            return self._coords
+
+    class _FakeBox:
+        def __init__(self, coords: list[int], cls_id: int) -> None:
+            self.xyxy = [_FakeTensor(coords)]
+            self.cls = [cls_id]
+
+    class _FakeYOLO:
+        names = {41: "cup", 39: "bottle"}
+
+        def predict(self, *args, **kwargs):
+            # First box is high in the frame (unreachable), second box is on the table (reachable)
+            return [
+                SimpleNamespace(
+                    boxes=[
+                        _FakeBox([300, 5, 340, 35], cls_id=41),
+                        _FakeBox([300, 220, 340, 260], cls_id=39),
+                    ],
+                    names=self.names,
+                )
+            ]
+
+    vision._yolo = _FakeYOLO()
+    ik = kin.inverse_kinematics(0.28, 0.0, 0.12, pitch_deg=-60.0)
+    telemetry = {"state": {"angles": ik.to_dict()}}
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+    candidates = vision.detect_target_objects(frame)
+    assert len(candidates) == 2
+    selected = next((det for det in candidates if fsm.is_detection_reachable(telemetry, det)), None)
+    assert selected is not None
+    assert selected.bbox == (300, 220, 340, 260)
+
+
+
 
 
