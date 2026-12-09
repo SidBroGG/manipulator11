@@ -110,7 +110,7 @@ def steps_to_angle(steps: int, stepper_cfg: Dict[str, Any]) -> float:
 
 
 class ActuatorController:
-    """Manages 6 servos (via pigpio 50Hz PWM) and NEMA 17 base stepper with safety interlocks."""
+    """Manages 5 servos (via pigpio 50Hz PWM) and NEMA 17 base stepper with safety interlocks."""
 
     SERVO_AXES = ("shoulder", "elbow", "wrist_pitch", "wrist_roll", "gripper")
 
@@ -261,7 +261,6 @@ class ActuatorController:
                     self._step_velocity = 0.0
                     self._step_accum = 0.0
                     self._watchdog_triggered = True
-                    self._set_servo_us(int(self.servos_cfg["shoulder_b"]["gpio"]), 0)
                     if hasattr(self.pi, "wave_tx_stop"):
                         self.pi.wave_tx_stop()
                 return True
@@ -278,7 +277,6 @@ class ActuatorController:
 
             max_delta = self.max_servo_speed * dt
             changed = False
-            shoulder_moved = False
             for axis in self.SERVO_AXES:
                 cur = self._current_angles[axis]
                 tgt = self._target_angles[axis]
@@ -287,11 +285,9 @@ class ActuatorController:
                     step = max(-max_delta, min(max_delta, diff))
                     self._current_angles[axis] = cur + step
                     changed = True
-                    if axis == "shoulder":
-                        shoulder_moved = True
 
-            if changed or (not shoulder_moved and self._is_shoulder_b_active()):
-                self._apply_all_servos(shoulder_moving=shoulder_moved)
+            if changed:
+                self._apply_all_servos()
 
             direction, steps_this_tick = self._plan_stepper_tick(dt)
 
@@ -368,7 +364,7 @@ class ActuatorController:
 
     def _servo_cfg_for_axis(self, axis: str) -> Dict[str, Any]:
         if axis == "shoulder":
-            return self.servos_cfg["shoulder_a"]
+            return self.servos_cfg["shoulder_b"]
         return self.servos_cfg[axis]
 
     def _set_servo_us(self, gpio: int, us: int, force: bool = False) -> None:
@@ -377,24 +373,10 @@ class ActuatorController:
             self.pi.set_servo_pulsewidth(gpio, us)
             self._last_pulsewidths[gpio] = us
 
-    def _is_shoulder_b_active(self) -> bool:
-        """Return True if shoulder_b currently has a non-zero PWM pulsewidth."""
-        gpio_b = int(self.servos_cfg["shoulder_b"]["gpio"])
-        return self._last_pulsewidths.get(gpio_b, 0) != 0
-
-    def _apply_all_servos(self, force: bool = False, shoulder_moving: bool = False) -> None:
-        """Write microsecond pulsewidths to all servos; disable shoulder_b when shoulder is idle."""
-        shoulder_deg = self._current_angles["shoulder"]
-        cfg_a = self.servos_cfg["shoulder_a"]
-        us_a = angle_to_pulsewidth(shoulder_deg, cfg_a)
-        self._set_servo_us(int(cfg_a["gpio"]), us_a, force=force)
-
-        cfg_b = self.servos_cfg["shoulder_b"]
-        us_b = angle_to_pulsewidth(shoulder_deg, cfg_b) if shoulder_moving else 0
-        self._set_servo_us(int(cfg_b["gpio"]), us_b, force=force)
-
-        for axis in ("elbow", "wrist_pitch", "wrist_roll", "gripper"):
-            cfg = self.servos_cfg[axis]
+    def _apply_all_servos(self, force: bool = False) -> None:
+        """Write microsecond pulsewidths to all servos with continuous active PWM hold."""
+        for axis in self.SERVO_AXES:
+            cfg = self._servo_cfg_for_axis(axis)
             us = angle_to_pulsewidth(self._current_angles[axis], cfg)
             self._set_servo_us(int(cfg["gpio"]), us, force=force)
 

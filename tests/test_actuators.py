@@ -1,4 +1,4 @@
-"""Unit tests for microsecond/step conversions, synchronous shoulder inversion, PARK safety, and watchdog."""
+"""Unit tests for microsecond/step conversions, shoulder inversion, PARK safety, and watchdog."""
 
 import json
 import time
@@ -21,13 +21,9 @@ class TestActuators(unittest.TestCase):
             self.config = json.load(f)
 
     def test_angle_to_pulsewidth_and_shoulder_inversion(self) -> None:
-        cfg_a = self.config["servos"]["shoulder_a"]
         cfg_b = self.config["servos"]["shoulder_b"]
-        # At 0 deg, A is us_min, B (inverted) is us_max
-        self.assertEqual(angle_to_pulsewidth(0.0, cfg_a), cfg_a["us_min"])
+        # At 0 deg, shoulder_b (inverted) is us_max; at angle_max, it is us_min
         self.assertEqual(angle_to_pulsewidth(0.0, cfg_b), cfg_b["us_max"])
-        # At angle_max, A is us_max, B is us_min
-        self.assertEqual(angle_to_pulsewidth(cfg_a["angle_max"], cfg_a), cfg_a["us_max"])
         self.assertEqual(angle_to_pulsewidth(cfg_b["angle_max"], cfg_b), cfg_b["us_min"])
 
     def test_angle_to_steps_microstep_1_and_soft_limits(self) -> None:
@@ -59,33 +55,27 @@ class TestActuators(unittest.TestCase):
         ctrl = ActuatorController(
             self.config, mock=True, pi_factory=lambda: mock_pi, register_signals=False
         )
-        # Immediately active PWM on startup for all holding servos; shoulder_b is off when idle
+        # Immediately active PWM on startup for all servos including shoulder_b
         for name, cfg in self.config["servos"].items():
             pw = mock_pi.get_servo_pulsewidth(cfg["gpio"])
-            if name == "shoulder_b":
-                self.assertEqual(pw, 0, "shoulder_b should be disabled when shoulder is idle")
-            else:
-                self.assertGreater(pw, 0, f"{name} PWM not active")
+            self.assertGreater(pw, 0, f"{name} PWM not active")
 
-        # Move to LOOKOUT: both shoulder_a and shoulder_b must be active while moving
+        # Move to LOOKOUT: shoulder_b must remain active while moving and when idle at LOOKOUT
         ctrl.move_to_pose("LOOKOUT", from_host=True)
         ctrl.step_tick(0.02)
-        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_a"]["gpio"]), 0)
         self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
 
         for _ in range(150):
             ctrl.step_tick(0.02)
 
         self.assertFalse(ctrl.is_at_pose("PARK"))
-        # Once idle at LOOKOUT, shoulder_a holds position while shoulder_b is disabled
-        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_a"]["gpio"]), 0)
-        self.assertEqual(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
+        # Once idle at LOOKOUT, shoulder_b continues holding position with active PWM
+        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
 
-        # Moving another joint while shoulder stays still keeps shoulder_b disabled
+        # Moving another joint while shoulder stays still keeps shoulder_b active
         ctrl.set_targets({"elbow": 30.0}, from_host=True)
         ctrl.step_tick(0.02)
-        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_a"]["gpio"]), 0)
-        self.assertEqual(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
+        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
 
         # Safe shutdown must park first, THEN set pulsewidths to 0
         ctrl.safe_park_and_shutdown(timeout_s=5.0)
@@ -106,17 +96,14 @@ class TestActuators(unittest.TestCase):
         triggered = ctrl.check_watchdog()
         self.assertTrue(triggered)
         self.assertTrue(ctrl.get_state()["watchdog_triggered"])
-        # Holding load-bearing servos keep active PWM (> 0); shoulder_b is off since motion is frozen
+        # All load-bearing servos (including shoulder_b) keep active PWM (> 0)
         for name, cfg in self.config["servos"].items():
             if cfg.get("load_bearing"):
-                if name == "shoulder_b":
-                    self.assertEqual(mock_pi.get_servo_pulsewidth(cfg["gpio"]), 0)
-                else:
-                    self.assertGreater(
-                        mock_pi.get_servo_pulsewidth(cfg["gpio"]),
-                        0,
-                        f"load-bearing {name} dropped PWM during watchdog",
-                    )
+                self.assertGreater(
+                    mock_pi.get_servo_pulsewidth(cfg["gpio"]),
+                    0,
+                    f"load-bearing {name} dropped PWM during watchdog",
+                )
         ctrl.safe_park_and_shutdown(timeout_s=5.0)
 
     def test_pi_without_output_attr_and_idempotent_shutdown(self) -> None:

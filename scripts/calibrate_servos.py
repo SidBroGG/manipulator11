@@ -149,33 +149,17 @@ def _build_degree_targets(
     active: str,
     target_angle: float,
     servos: Dict[str, Dict[str, Any]],
-    shoulder_sync: bool,
 ) -> Dict[str, int]:
     """Build target pulsewidth map from a target angle in degrees."""
-    targets = {active: clamp_us(angle_to_pulsewidth(target_angle, servos[active]))}
-    if shoulder_sync and active in ("shoulder_a", "shoulder_b"):
-        pair = "shoulder_b" if active == "shoulder_a" else "shoulder_a"
-        if pair in servos:
-            targets[pair] = clamp_us(angle_to_pulsewidth(target_angle, servos[pair]))
-    return targets
+    return {active: clamp_us(angle_to_pulsewidth(target_angle, servos[active]))}
 
 
 def _build_servo_targets(
     active: str,
     target_val: int,
-    servos: Dict[str, Dict[str, Any]],
-    current_us: Dict[str, int],
-    shoulder_sync: bool,
 ) -> Dict[str, int]:
-    """Build target pulsewidth map, applying inverse sync for shoulder_a/b when enabled."""
-    clamped = clamp_us(target_val)
-    targets = {active: clamped}
-    if shoulder_sync and active in ("shoulder_a", "shoulder_b"):
-        pair = "shoulder_b" if active == "shoulder_a" else "shoulder_a"
-        if pair in servos:
-            applied_delta = clamped - current_us[active]
-            targets[pair] = clamp_us(current_us[pair] - applied_delta)
-    return targets
+    """Build target pulsewidth map for the active servo."""
+    return {active: clamp_us(target_val)}
 
 
 def calibrate(
@@ -203,26 +187,16 @@ def calibrate(
     step_delay = 0.0 if mock else (1.0 / control_hz)
     speed = max(20.0, float(speed_us_s))
 
-    # Immediately enable active PWM hold on all servos at PARK pulsewidths;
-    # keep shoulder_b disabled while the shoulder joint is stationary.
+    # Immediately enable active PWM hold on all servos at PARK pulsewidths
     current_us = park_targets_us(servos, park_pose)
     for name, cfg in servos.items():
-        if name == "shoulder_b":
-            pi.set_servo_pulsewidth(int(cfg["gpio"]), 0)
-        else:
-            pi.set_servo_pulsewidth(int(cfg["gpio"]), current_us[name])
+        pi.set_servo_pulsewidth(int(cfg["gpio"]), current_us[name])
 
-    shoulder_sync = True
-
-    def _move_with_shoulder_hold(targets: Dict[str, int]) -> None:
-        if "shoulder_b" in targets and "shoulder_b" in servos:
-            pi.set_servo_pulsewidth(int(servos["shoulder_b"]["gpio"]), current_us["shoulder_b"])
+    def _move_servos(targets: Dict[str, int]) -> None:
         smooth_move_servos(
             pi, servos, current_us, targets,
             control_hz=control_hz, speed_us_s=speed, step_delay=step_delay,
         )
-        if shoulder_sync and "shoulder_b" in servos:
-            pi.set_servo_pulsewidth(int(servos["shoulder_b"]["gpio"]), 0)
 
     def _handle_sigterm(_signum: int, _frame: Any) -> None:
         raise KeyboardInterrupt
@@ -239,16 +213,15 @@ def calibrate(
     print("Servos:", ", ".join(names))
     print(
         "Commands: <name> | shoulder | +N / -N | <us_value> | deg <angle> / <angle>deg | "
-        "min | mid | max | park | speed <us/s> | sync | set_min | set_max | set_park | save | quit"
+        "min | mid | max | park | speed <us/s> | set_min | set_max | set_park | save | quit"
     )
 
     try:
         while True:
             cfg = servos[active]
             cur_deg = pulsewidth_to_angle(current_us[active], cfg)
-            sync_tag = " [SYNC]" if (shoulder_sync and active.startswith("shoulder_")) else ""
             prompt = (
-                f"[{active}{sync_tag} GPIO={cfg['gpio']} cur={current_us[active]}us ({cur_deg:g}deg) "
+                f"[{active} GPIO={cfg['gpio']} cur={current_us[active]}us ({cur_deg:g}deg) "
                 f"min={cfg['us_min']} max={cfg['us_max']} spd={int(speed)}us/s]> "
             )
             try:
@@ -260,11 +233,8 @@ def calibrate(
             if not cmd:
                 continue
 
-            if cmd == "shoulder" and "shoulder_a" in servos:
-                active = "shoulder_a"
-                shoulder_sync = True
-                if "shoulder_b" in servos:
-                    pi.set_servo_pulsewidth(int(servos["shoulder_b"]["gpio"]), 0)
+            if cmd == "shoulder" and "shoulder_b" in servos:
+                active = "shoulder_b"
                 continue
 
             if cmd in servos:
@@ -274,16 +244,13 @@ def calibrate(
             rel = _parse_relative_us(cmd)
             deg_cmd = _parse_degree_command(cmd)
             if rel is not None:
-                targets = _build_servo_targets(active, current_us[active] + rel, servos, current_us, shoulder_sync)
-                _move_with_shoulder_hold(targets)
+                _move_servos(_build_servo_targets(active, current_us[active] + rel))
             elif deg_cmd is not None:
                 is_rel, deg_val = deg_cmd
                 target_deg = (pulsewidth_to_angle(current_us[active], cfg) + deg_val) if is_rel else deg_val
-                targets = _build_degree_targets(active, target_deg, servos, shoulder_sync)
-                _move_with_shoulder_hold(targets)
+                _move_servos(_build_degree_targets(active, target_deg, servos))
             elif cmd.isdigit():
-                targets = _build_servo_targets(active, int(cmd), servos, current_us, shoulder_sync)
-                _move_with_shoulder_hold(targets)
+                _move_servos(_build_servo_targets(active, int(cmd)))
             elif cmd in ("min", "max", "mid"):
                 if cmd == "min":
                     raw_target = int(cfg["us_min"])
@@ -291,10 +258,9 @@ def calibrate(
                     raw_target = int(cfg["us_max"])
                 else:
                     raw_target = (int(cfg["us_min"]) + int(cfg["us_max"])) // 2
-                targets = _build_servo_targets(active, raw_target, servos, current_us, shoulder_sync)
-                _move_with_shoulder_hold(targets)
+                _move_servos(_build_servo_targets(active, raw_target))
             elif cmd == "park":
-                _move_with_shoulder_hold(park_targets_us(servos, park_pose))
+                _move_servos(park_targets_us(servos, park_pose))
             elif cmd.startswith("speed "):
                 parts = cmd.split(maxsplit=1)
                 if len(parts) == 2 and parts[1].replace(".", "", 1).isdigit():
@@ -302,34 +268,14 @@ def calibrate(
                     print(f"Smooth speed set to {speed:.0f} us/s")
                 else:
                     print("Usage: speed <us_per_sec> (20..2000)")
-            elif cmd == "sync":
-                shoulder_sync = not shoulder_sync
-                if "shoulder_b" in servos:
-                    pw = 0 if shoulder_sync else current_us["shoulder_b"]
-                    pi.set_servo_pulsewidth(int(servos["shoulder_b"]["gpio"]), pw)
-                print(f"Shoulder A/B inverse sync: {'ON' if shoulder_sync else 'OFF'}")
             elif cmd == "set_min":
-                if shoulder_sync and active in ("shoulder_a", "shoulder_b"):
-                    for sname in ("shoulder_a", "shoulder_b"):
-                        if sname in servos:
-                            scfg = servos[sname]
-                            key = "us_max" if scfg.get("inverted", False) else "us_min"
-                            scfg[key] = current_us[sname]
-                            print(f"Updated {sname}.{key} = {scfg[key]}")
-                else:
-                    cfg["us_min"] = current_us[active]
-                    print(f"Updated {active}.us_min = {cfg['us_min']}")
+                key = "us_max" if cfg.get("inverted", False) else "us_min"
+                cfg[key] = current_us[active]
+                print(f"Updated {active}.{key} = {cfg[key]}")
             elif cmd == "set_max":
-                if shoulder_sync and active in ("shoulder_a", "shoulder_b"):
-                    for sname in ("shoulder_a", "shoulder_b"):
-                        if sname in servos:
-                            scfg = servos[sname]
-                            key = "us_min" if scfg.get("inverted", False) else "us_max"
-                            scfg[key] = current_us[sname]
-                            print(f"Updated {sname}.{key} = {scfg[key]}")
-                else:
-                    cfg["us_max"] = current_us[active]
-                    print(f"Updated {active}.us_max = {cfg['us_max']}")
+                key = "us_min" if cfg.get("inverted", False) else "us_max"
+                cfg[key] = current_us[active]
+                print(f"Updated {active}.{key} = {cfg[key]}")
             elif cmd == "set_park":
                 axis = "shoulder" if active.startswith("shoulder_") else active
                 park_pose[axis] = pulsewidth_to_angle(current_us[active], cfg)
@@ -351,7 +297,7 @@ def calibrate(
             signal.signal(signal.SIGTERM, prev_sigterm)
         # Smoothly return all servos to PARK before releasing PWM
         print("Smoothly returning to PARK...")
-        _move_with_shoulder_hold(park_targets_us(servos, park_pose))
+        _move_servos(park_targets_us(servos, park_pose))
         if not mock:
             time.sleep(0.3)
         for cfg in servos.values():

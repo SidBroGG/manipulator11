@@ -39,7 +39,7 @@ pip install -r requirements-host.txt
 Для работы распознавания жестов скачайте модель MediaPipe `hand_landmarker.task` в `models/hand_landmarker.task` (при отсутствии модели или камеры в режиме `--mock` используется симуляция).
 
 ## Калибровка сервоприводов
-Перед первым запуском откалибруйте `us_min` и `us_max` (особенно для оппозитных `Shoulder A` и `Shoulder B`):
+Перед первым запуском откалибруйте `us_min` и `us_max` (особенно для несущих `Shoulder B`, `Elbow` и `Wrist Pitch`):
 ```bash
 python scripts/calibrate_servos.py --config config.json
 ```

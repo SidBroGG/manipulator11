@@ -32,22 +32,13 @@
     "accel_steps_s2": 800.0
   },
   "servos": {
-    "shoulder_a": {
-      "gpio": 26,
-      "us_min": 1461,
-      "us_max": 2450,
-      "angle_min": 0.0,
-      "angle_max": 90.0,
-      "inverted": false,
-      "load_bearing": true
-    },
     "shoulder_b": {
       "gpio": 19,
       "us_min": 550,
       "us_max": 1461,
       "angle_min": 0.0,
       "angle_max": 90.0,
-      "inverted": true,
+      "inverted": "false",
       "load_bearing": true
     },
     "elbow": {
