@@ -24,6 +24,8 @@ class Rangefinder:
         self.timing_budget_us = max(20000, int(sensors_cfg.get("vl53l0x_timing_budget_us", 20000)))
         window_size = max(1, int(sensors_cfg.get("vl53l0x_median_window", 5)))
         self._window: Deque[float] = deque(maxlen=window_size)
+        self._outlier_streak: int = 0
+        self._outlier_reset_count: int = min(3, window_size)
         self._mock_distance_mm = 150.0
         self._sensor = None
 
@@ -44,13 +46,18 @@ class Rangefinder:
         self._mock_distance_mm = float(distance_mm)
 
     def read_mm(self) -> float:
-        """Read raw distance in mm and return median-filtered value, discarding >= 8000mm outliers."""
+        """Read raw distance in mm and return median-filtered value, resetting stale buffer on outlier streaks."""
         if self.mock or self._sensor is None:
             raw = self._mock_distance_mm
         else:
             raw = float(self._sensor.range)
         if raw < 8000.0:
+            self._outlier_streak = 0
             self._window.append(raw)
+        else:
+            self._outlier_streak += 1
+            if self._outlier_streak >= self._outlier_reset_count:
+                self._window.clear()
         if not self._window:
             return float(raw)
         return float(statistics.median(self._window))

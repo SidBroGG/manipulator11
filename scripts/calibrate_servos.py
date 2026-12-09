@@ -269,13 +269,11 @@ def calibrate(
                 else:
                     print("Usage: speed <us_per_sec> (20..2000)")
             elif cmd == "set_min":
-                key = "us_max" if cfg.get("inverted", False) else "us_min"
-                cfg[key] = current_us[active]
-                print(f"Updated {active}.{key} = {cfg[key]}")
+                cfg["us_min"] = current_us[active]
+                print(f"Updated {active}.us_min = {cfg['us_min']}")
             elif cmd == "set_max":
-                key = "us_min" if cfg.get("inverted", False) else "us_max"
-                cfg[key] = current_us[active]
-                print(f"Updated {active}.{key} = {cfg[key]}")
+                cfg["us_max"] = current_us[active]
+                print(f"Updated {active}.us_max = {cfg['us_max']}")
             elif cmd == "set_park":
                 axis = "shoulder" if active.startswith("shoulder_") else active
                 park_pose[axis] = pulsewidth_to_angle(current_us[active], cfg)

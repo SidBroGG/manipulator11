@@ -158,13 +158,20 @@ class ActuatorController:
         self._current_steps: int = 0
         self._target_steps: int = 0
         self._step_velocity: float = 0.0
+        self._step_direction: int = 0
         self._step_accum: float = 0.0
 
-        # Start in PARK pose with immediate active PWM hold to prevent collapse
+        # Start from active pigpio pulsewidths if already running to avoid jerking to PARK
         park_pose = self.poses_cfg["PARK"]
-        self._current_angles: Dict[str, float] = {
-            axis: float(park_pose[axis]) for axis in self.SERVO_AXES
-        }
+        self._current_angles: Dict[str, float] = {}
+        for axis in self.SERVO_AXES:
+            cfg = self._servo_cfg_for_axis(axis)
+            gpio = int(cfg["gpio"])
+            active_pw = int(self.pi.get_servo_pulsewidth(gpio)) if hasattr(self.pi, "get_servo_pulsewidth") else 0
+            if 500 <= active_pw <= 2500:
+                self._current_angles[axis] = pulsewidth_to_angle(active_pw, cfg)
+            else:
+                self._current_angles[axis] = float(park_pose[axis])
         self._target_angles: Dict[str, float] = dict(self._current_angles)
         self._pwm_active: bool = True
         self._shutting_down: bool = False
@@ -259,6 +266,7 @@ class ActuatorController:
                     self._target_angles = dict(self._current_angles)
                     self._target_steps = self._current_steps
                     self._step_velocity = 0.0
+                    self._step_direction = 0
                     self._step_accum = 0.0
                     self._watchdog_triggered = True
                     if hasattr(self.pi, "wave_tx_stop"):
@@ -292,27 +300,44 @@ class ActuatorController:
             direction, steps_this_tick = self._plan_stepper_tick(dt)
 
         if steps_this_tick > 0:
+            self._wait_for_wave_idle()
             self.pi.write(self._gpio_dir, 1 if direction > 0 else 0)
             self._emit_stepper_pulses(steps_this_tick, dt)
 
     def _plan_stepper_tick(self, dt: float) -> tuple[int, int]:
-        """Trapezoidal acceleration/deceleration step planner with fractional step accumulator."""
+        """Trapezoidal acceleration/deceleration step planner with safe zero-velocity reversal."""
         diff_steps = self._target_steps - self._current_steps
         if diff_steps == 0:
             self._step_velocity = 0.0
+            self._step_direction = 0
             self._step_accum = 0.0
             return (0, 0)
 
         max_spd = float(self.stepper_cfg.get("max_speed_steps_s", 400.0))
         accel = float(self.stepper_cfg.get("accel_steps_s2", 800.0))
-        direction = 1 if diff_steps > 0 else -1
+        desired_dir = 1 if diff_steps > 0 else -1
 
-        # Stopping distance: v^2 / (2 * a)
-        stop_dist = (self._step_velocity ** 2) / (2.0 * accel) if accel > 0 else 0.0
-        if abs(diff_steps) <= stop_dist:
-            self._step_velocity = max(0.0, self._step_velocity - accel * dt)
+        if self._step_direction == 0:
+            self._step_direction = desired_dir
+
+        if desired_dir != self._step_direction:
+            # Decelerate to zero velocity before reversing direction
+            if self._step_velocity > 0.0:
+                self._step_velocity = max(0.0, self._step_velocity - accel * dt)
+            if self._step_velocity <= 0.0:
+                self._step_velocity = 0.0
+                self._step_direction = desired_dir
+                self._step_accum = 0.0
+                return (0, 0)
+            direction = self._step_direction
         else:
-            self._step_velocity = min(max_spd, self._step_velocity + accel * dt)
+            direction = desired_dir
+            # Stopping distance: v^2 / (2 * a)
+            stop_dist = (self._step_velocity ** 2) / (2.0 * accel) if accel > 0 else 0.0
+            if abs(diff_steps) <= stop_dist:
+                self._step_velocity = max(0.0, self._step_velocity - accel * dt)
+            else:
+                self._step_velocity = min(max_spd, self._step_velocity + accel * dt)
 
         self._step_accum += self._step_velocity * dt
         steps_this_tick = int(self._step_accum)
@@ -320,9 +345,23 @@ class ActuatorController:
             return (0, 0)
 
         self._step_accum -= steps_this_tick
-        steps_this_tick = min(steps_this_tick, abs(diff_steps))
+        if direction == desired_dir:
+            steps_this_tick = min(steps_this_tick, abs(diff_steps))
         self._current_steps += direction * steps_this_tick
+        if self._current_steps == self._target_steps:
+            self._step_velocity = 0.0
+            self._step_direction = 0
+            self._step_accum = 0.0
         return (direction, steps_this_tick)
+
+    def _wait_for_wave_idle(self) -> None:
+        """Wait for any active pigpio DMA waveform to finish before switching DIR."""
+        if self._last_wave_id is not None and hasattr(self.pi, "wave_tx_busy"):
+            while self.pi.wave_tx_busy():
+                time.sleep(0.0005)
+            if hasattr(self.pi, "wave_delete"):
+                self.pi.wave_delete(self._last_wave_id)
+            self._last_wave_id = None
 
     def _emit_stepper_pulses(self, steps_count: int, dt: float) -> None:
         """Emit evenly spaced step pulses using pigpio DMA waveforms when available."""
@@ -340,11 +379,7 @@ class ActuatorController:
             period_us = max(pulse_high_us + 10, int(round((dt * 1_000_000.0) / steps_count)))
             pulse_low_us = period_us - pulse_high_us
 
-            if self._last_wave_id is not None:
-                while self.pi.wave_tx_busy():
-                    time.sleep(0.0005)
-                self.pi.wave_delete(self._last_wave_id)
-                self._last_wave_id = None
+            self._wait_for_wave_idle()
 
             step_mask = 1 << self._gpio_step
             pulses = []

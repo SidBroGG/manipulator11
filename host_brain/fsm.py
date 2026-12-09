@@ -74,18 +74,28 @@ class ManipulatorFSM:
         self._last_detection_at: float = time.monotonic()
         self._grasp_xyz: Optional[list[float]] = None
         self._grasp_pitch_deg: float = -75.0
+        self._last_grasp_tick: float = time.monotonic()
+        self._grasp_lift_at: float = time.monotonic()
+        self._grasp_descent_speed_m_s = float(config.get("safety", {}).get("grasp_descent_speed_m_s", 0.04))
         self._deliver_step: int = 0
         self._deliver_open_at: float = 0.0
-        self._slew_search_speed_m_s = float(vis_cfg.get("slew_search_speed_m_s", 0.08))
-        self._slew_search_range_m = float(vis_cfg.get("slew_search_range_m", 1.0))
+        self._slew_cam_z_m = float(vis_cfg.get("slew_search_cam_z_m", 0.26))
+        self._slew_cam_r_m = float(vis_cfg.get("slew_search_cam_r_m", 0.25))
+        self._slew_cam_pitch_deg = float(vis_cfg.get("slew_search_cam_pitch_deg", -60.0))
+        self._slew_sector_deg = float(vis_cfg.get("slew_search_sector_deg", 25.0))
+        self._slew_scan_speed_deg_s = float(vis_cfg.get("slew_search_speed_deg_s", 20.0))
         self._slew_search_timeout_s = float(vis_cfg.get("slew_search_timeout_s", 15.0))
         self._slew_search_settle_s = float(vis_cfg.get("slew_search_settle_s", 0.4))
         self._last_slew_tick: float = time.monotonic()
-        self._slew_offset_m: float = 0.0
+        self._slew_center_base_deg: float = 0.0
+        self._slew_base_offset_deg: float = 0.0
         self._slew_dir: float = 1.0
+        self._slew_arrived: bool = False
+        self._slew_arrived_at: float = time.monotonic()
         self._slew_anchor: Optional[Tuple[float, float]] = None
-        self._slew_workspace_hits: int = 0
+        self._slew_sector_hits: int = 0
         self._last_slew_log_at: float = 0.0
+        self._visual_servo_positioned: bool = False
 
     def transition(self, new_state: ArmState) -> None:
         logger.info("FSM: %s -> %s", self.state.name, new_state.name)
@@ -100,57 +110,58 @@ class ManipulatorFSM:
             self._lookout_pitch_deg = self._lookout_default_pitch
         elif new_state == ArmState.SLEW_SEARCH:
             self._last_slew_tick = now
-            self._slew_offset_m = 0.0
+            self._slew_base_offset_deg = 0.0
             self._slew_dir = 1.0
+            self._slew_arrived = False
+            self._slew_arrived_at = now
             self._slew_anchor = None
-            self._slew_workspace_hits = 0
+            self._slew_sector_hits = 0
             self._last_slew_log_at = 0.0
         elif new_state == ArmState.VISUAL_SERVO:
             self._last_detection_at = now
+            self._visual_servo_positioned = False
         elif new_state == ArmState.LASER_GRASP:
             self._grasp_xyz = None
+            self._last_grasp_tick = now
+            self._grasp_lift_at = now
         elif new_state == ArmState.DELIVER:
             self._deliver_step = 0
             self._deliver_open_at = now
 
-    def _solve_ik_at_xy(self, px: float, py: float) -> Optional[Dict[str, float]]:
-        """Solve camera-aimed IK at search height (z=0.12m) across pitch candidates."""
-        for pitch_deg in (-75.0, -60.0, -45.0):
+    def _solve_slew_pose(self, base_deg: float) -> Optional[Dict[str, float]]:
+        """Solve high-clearance camera IK (z_cam ~ 0.24-0.28m, z_gripper >= 0.08m) at a fixed camera pitch."""
+        clamped_base = max(self._min_base_deg, min(self._max_base_deg, float(base_deg)))
+        rad = math.radians(clamped_base)
+        for r_cam in (self._slew_cam_r_m, 0.30, 0.28, 0.32):
+            px = r_cam * math.cos(rad)
+            py = r_cam * math.sin(rad)
             try:
-                ik = self.kin.inverse_kinematics_camera(px, py, 0.12, cam_pitch_deg=pitch_deg)
-                return ik.to_dict()
+                ik = self.kin.inverse_kinematics_camera(
+                    px,
+                    py,
+                    self._slew_cam_z_m,
+                    cam_pitch_deg=self._slew_cam_pitch_deg,
+                )
             except ValueError:
                 continue
+            _, _, z_grip = self.kin.forward_kinematics(ik.base, ik.shoulder, ik.elbow, ik.wrist_pitch)
+            if z_grip >= 0.08:
+                return ik.to_dict()
         return None
 
     def _resolve_slew_anchor(self, tx: float, ty: float) -> Tuple[float, float, Dict[str, float]]:
-        """Resolve reachable anchor (x, y) and joint angles for SLEW_SEARCH."""
+        """Resolve reachable high-clearance anchor (x, y) and joint angles for SLEW_SEARCH."""
         r = math.hypot(tx, ty)
-        if r > 1e-6:
-            base_deg = math.degrees(math.atan2(ty, tx))
-            if not (self._min_base_deg <= base_deg <= self._max_base_deg):
-                raise ValueError(f"Base angle {base_deg:.1f} outside soft limits")
-            ux, uy = tx / r, ty / r
-            r_clamped = max(0.17, min(0.30, r))
-            candidates = [(tx, ty), (ux * r_clamped, uy * r_clamped)]
-        else:
-            candidates = [(0.20, 0.0)]
-
-        last_exc: Optional[ValueError] = None
-        for cx, cy in candidates:
-            for pitch_deg in (-75.0, -60.0, -45.0):
-                try:
-                    ik = self.kin.inverse_kinematics_camera(cx, cy, 0.12, cam_pitch_deg=pitch_deg)
-                    return cx, cy, ik.to_dict()
-                except ValueError as exc:
-                    last_exc = exc
-        assert last_exc is not None
-        raise last_exc
-
-    def _solve_slew_ik(self, tx: float, ty: float) -> Dict[str, float]:
-        """Solve IK for SLEW_SEARCH across pitch angles, clamping radius along bearing if needed."""
-        _, _, joints = self._resolve_slew_anchor(tx, ty)
-        return joints
+        base_deg = math.degrees(math.atan2(ty, tx)) if r > 1e-6 else 0.0
+        if not (self._min_base_deg <= base_deg <= self._max_base_deg):
+            raise ValueError(f"Base angle {base_deg:.1f} outside soft limits")
+        joints = self._solve_slew_pose(base_deg)
+        if joints is None:
+            raise ValueError(
+                f"No high-clearance camera IK at base={base_deg:.1f}deg z_cam={self._slew_cam_z_m:.2f}m"
+            )
+        rad = math.radians(joints["base"])
+        return self._slew_cam_r_m * math.cos(rad), self._slew_cam_r_m * math.sin(rad), joints
 
     def _slew_ray_unit_xy(self) -> Optional[Tuple[float, float]]:
         """Return normalized XY direction of the pointing finger ray on the table plane."""
@@ -214,24 +225,63 @@ class ManipulatorFSM:
             return None
         return (cam_origin[0] + t * dx, cam_origin[1] + t * dy)
 
+    def _grasp_ik_for_xy(self, x: float, y: float) -> Optional[Dict[str, float]]:
+        """Return IK solution if (x, y) is reachable for grasping at z = 0.04..0.08 m."""
+        for z_grasp in (0.06, 0.04, 0.08):
+            for pitch_deg in (-75.0, -60.0, -45.0):
+                try:
+                    return self.kin.inverse_kinematics(x, y, z_grasp, pitch_deg=pitch_deg).to_dict()
+                except ValueError:
+                    continue
+        return None
+
     def is_detection_reachable(
         self,
         telemetry: Dict[str, Any],
         detection: Optional[ObjectDetection],
     ) -> bool:
-        """Return True if the detected object's estimated table position is within IK reach."""
+        """Return True if the detected object's estimated table position is within grasp IK reach (z=0.04..0.08m)."""
         if detection is None:
             return False
         table_xy = self._project_detection_to_table_xy(telemetry, detection)
         if table_xy is None:
             return False
-        for pitch_deg in (-75.0, -60.0, -45.0, -30.0):
-            try:
-                self.kin.inverse_kinematics(table_xy[0], table_xy[1], 0.12, pitch_deg=pitch_deg)
-                return True
-            except ValueError:
+        return self._grasp_ik_for_xy(table_xy[0], table_xy[1]) is not None
+
+    def _distance_to_gesture_ray(self, ox: float, oy: float) -> float:
+        """Compute 2D distance from object (ox, oy) to gesture target point / ray on Z=0."""
+        tx, ty, _ = self.target_table_xyz or (0.30, 0.0, 0.0)
+        dx, dy = ox - tx, oy - ty
+        pt_dist = math.hypot(dx, dy)
+        ray_xy = self._slew_ray_unit_xy()
+        if ray_xy is None:
+            return pt_dist
+        ux, uy = ray_xy
+        proj = dx * ux + dy * uy
+        if proj < -0.10:
+            return pt_dist
+        perp_dist = abs(dx * uy - dy * ux)
+        return 0.7 * perp_dist + 0.3 * pt_dist
+
+    def select_best_detection(
+        self,
+        telemetry: Dict[str, Any],
+        candidates: list[ObjectDetection],
+    ) -> Optional[ObjectDetection]:
+        """Select the grasp-reachable object closest to the pointing gesture ray/point."""
+        best_det: Optional[ObjectDetection] = None
+        best_score = float("inf")
+        for det in candidates:
+            table_xy = self._project_detection_to_table_xy(telemetry, det)
+            if table_xy is None:
                 continue
-        return False
+            if self._grasp_ik_for_xy(table_xy[0], table_xy[1]) is None:
+                continue
+            score = self._distance_to_gesture_ray(table_xy[0], table_xy[1])
+            if score < best_score:
+                best_score = score
+                best_det = det
+        return best_det
 
     @staticmethod
     def _angles_reached(
@@ -259,7 +309,7 @@ class ManipulatorFSM:
     ) -> Dict[str, Any]:
         """Compute next command dict for RPi based on current state, telemetry, and vision."""
         raw_dist = telemetry.get("distance_mm")
-        distance_mm = float(raw_dist) if raw_dist is not None else 200.0
+        distance_mm: Optional[float] = float(raw_dist) if raw_dist is not None else None
 
         if self.state == ArmState.PARK:
             return {"cmd": "move_pose", "pose": "PARK"}
@@ -339,7 +389,7 @@ class ManipulatorFSM:
 
         if self.state == ArmState.SLEW_SEARCH:
             now = time.monotonic()
-            tx, ty, _ = self.target_table_xyz or (0.20, 0.0, 0.0)
+            tx, ty, _ = self.target_table_xyz or (self._slew_cam_r_m, 0.0, 0.0)
             if self._slew_anchor is None:
                 try:
                     ax, ay, joints = self._resolve_slew_anchor(tx, ty)
@@ -351,60 +401,56 @@ class ManipulatorFSM:
                     self.transition(ArmState.LOOKOUT)
                     return {"cmd": "move_pose", "pose": "LOOKOUT"}
                 self._slew_anchor = (ax, ay)
+                self._slew_center_base_deg = float(joints["base"])
+                self._slew_base_offset_deg = 0.0
                 self._current_joints = joints
-                ray_xy = self._slew_ray_unit_xy()
+                self._last_slew_tick = now
                 logger.info(
-                    "SLEW_SEARCH anchor=(%.3f, %.3f) from target=(%.3f, %.3f), ray_xy=%s, "
+                    "SLEW_SEARCH anchor=(%.3f, %.3f) center_base=%.1fdeg z_cam=%.2fm cam_pitch=%.1fdeg "
                     "joints=(base=%.1f, sh=%.1f, el=%.1f, wp=%.1f)",
                     ax,
                     ay,
-                    tx,
-                    ty,
-                    tuple(round(v, 3) for v in ray_xy) if ray_xy else None,
+                    self._slew_center_base_deg,
+                    self._slew_cam_z_m,
+                    self._slew_cam_pitch_deg,
                     joints["base"],
                     joints["shoulder"],
                     joints["elbow"],
                     joints["wrist_pitch"],
                 )
+            elif not self._slew_arrived:
+                if self._angles_reached(
+                    telemetry,
+                    self._current_joints,
+                    ("base", "shoulder", "elbow", "wrist_pitch"),
+                    tol_deg=3.0,
+                ):
+                    self._slew_arrived = True
+                    self._slew_arrived_at = now
+                    self._last_slew_tick = now
+                    logger.info("SLEW_SEARCH reached start angle %.1fdeg; starting sector scan.", self._slew_center_base_deg)
             else:
-                ax, ay = self._slew_anchor
                 dt = min(0.2, max(0.0, now - self._last_slew_tick))
-                ray_xy = self._slew_ray_unit_xy()
-                if ray_xy is None and (now - self._last_slew_log_at) >= 0.4:
-                    logger.warning("SLEW_SEARCH stationary: target_ray_dir=%s has zero XY projection", self.target_ray_dir)
-                    self._last_slew_log_at = now
-                if ray_xy is not None and dt > 0.0:
-                    ux, uy = ray_xy
-                    s_next = self._slew_offset_m + self._slew_dir * self._slew_search_speed_m_s * dt
+                self._last_slew_tick = now
+                if dt > 0.0:
+                    next_offset = self._slew_base_offset_deg + self._slew_dir * self._slew_scan_speed_deg_s * dt
+                    target_base = self._slew_center_base_deg + next_offset
                     hit_limit = False
-                    if s_next >= self._slew_search_range_m:
-                        s_next = self._slew_search_range_m
+                    if next_offset >= self._slew_sector_deg or target_base >= self._max_base_deg:
+                        target_base = min(self._slew_center_base_deg + self._slew_sector_deg, self._max_base_deg)
+                        next_offset = target_base - self._slew_center_base_deg
                         hit_limit = True
-                    elif s_next <= -self._slew_search_range_m:
-                        s_next = -self._slew_search_range_m
+                    elif next_offset <= -self._slew_sector_deg or target_base <= self._min_base_deg:
+                        target_base = max(self._slew_center_base_deg - self._slew_sector_deg, self._min_base_deg)
+                        next_offset = target_base - self._slew_center_base_deg
                         hit_limit = True
 
-                    px, py = ax + s_next * ux, ay + s_next * uy
-                    joints = self._solve_ik_at_xy(px, py)
-                    if joints is not None and not hit_limit:
-                        self._slew_offset_m = s_next
-                        self._current_joints = joints
-                    else:
-                        if joints is not None:
-                            self._slew_offset_m = s_next
-                            self._current_joints = joints
-                        self._slew_workspace_hits += 1
-                        logger.info(
-                            "SLEW_SEARCH workspace limit #%d at xy=(%.3f, %.3f) s=%.3f; dir %.0f -> %.0f",
-                            self._slew_workspace_hits,
-                            px,
-                            py,
-                            s_next,
-                            self._slew_dir,
-                            -self._slew_dir,
-                        )
-                        if self._slew_workspace_hits >= 2:
-                            logger.info("SLEW_SEARCH reached workspace limits on both ends; returning to LOOKOUT.")
+                    self._slew_base_offset_deg = next_offset
+                    self._current_joints["base"] = round(target_base, 3)
+                    if hit_limit:
+                        self._slew_sector_hits += 1
+                        if self._slew_sector_hits >= 2:
+                            logger.info("SLEW_SEARCH completed sector scan without target; returning to LOOKOUT.")
                             self.target_table_xyz = None
                             self.target_ray_dir = None
                             self.deliver_palm_xyz = None
@@ -412,16 +458,13 @@ class ManipulatorFSM:
                             return {"cmd": "move_pose", "pose": "LOOKOUT"}
                         self._slew_dir = -self._slew_dir
 
-            self._last_slew_tick = now
             self._current_joints["gripper"] = float(self.poses["LOOKOUT"]["gripper"])
 
             reachable_detection = (
                 detection
-                if (detection is not None and self.is_detection_reachable(telemetry, detection))
+                if (self._slew_arrived and detection is not None and self.is_detection_reachable(telemetry, detection))
                 else None
             )
-            if detection is not None and reachable_detection is None and (now - self._last_slew_log_at) >= 0.4:
-                logger.info("SLEW_SEARCH ignoring unreachable %s; continuing along ray.", detection.label)
 
             elapsed = now - self._state_entered_at
             if (now - self._last_slew_log_at) >= 0.4:
@@ -429,13 +472,14 @@ class ManipulatorFSM:
                 det_str = (
                     f"{reachable_detection.label}@({reachable_detection.error_px[0]:.0f},{reachable_detection.error_px[1]:.0f})"
                     if reachable_detection is not None
-                    else ("ignored_unreachable" if detection is not None else "none")
+                    else ("waiting_arrival" if not self._slew_arrived else "none")
                 )
                 logger.info(
-                    "SLEW_SEARCH tick: s=%.3f/%.3f dir=%.0f joints=(base=%.1f, sh=%.1f, el=%.1f, wp=%.1f) "
+                    "SLEW_SEARCH tick: arrived=%s offset=%.1f/%.1fdeg dir=%.0f joints=(base=%.1f, sh=%.1f, el=%.1f, wp=%.1f) "
                     "det=%s elapsed=%.2fs",
-                    self._slew_offset_m,
-                    self._slew_search_range_m,
+                    self._slew_arrived,
+                    self._slew_base_offset_deg,
+                    self._slew_sector_deg,
                     self._slew_dir,
                     self._current_joints["base"],
                     self._current_joints["shoulder"],
@@ -444,7 +488,7 @@ class ManipulatorFSM:
                     det_str,
                     elapsed,
                 )
-            if reachable_detection is not None and elapsed > self._slew_search_settle_s:
+            if reachable_detection is not None and (now - self._slew_arrived_at) > self._slew_search_settle_s:
                 self.transition(ArmState.VISUAL_SERVO)
             elif elapsed > self._slew_search_timeout_s:
                 logger.warning("SLEW_SEARCH timed out without object detection; returning to LOOKOUT.")
@@ -457,33 +501,52 @@ class ManipulatorFSM:
 
         if self.state == ArmState.VISUAL_SERVO:
             now = time.monotonic()
-            reachable_detection = (
-                detection
-                if (detection is not None and self.is_detection_reachable(telemetry, detection))
-                else None
-            )
-            if reachable_detection is not None:
+            if detection is not None:
                 self._last_detection_at = now
-                ex, ey = reachable_detection.error_px
+                ex, ey = detection.error_px
                 deadband_px = 12.0
                 if abs(ex) < deadband_px and abs(ey) < deadband_px:
                     self.transition(ArmState.LASER_GRASP)
                     return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
-                angles = telemetry.get("state", {}).get("angles", {})
-                actual_base = float(angles.get("base", self._current_joints.get("base", 0.0)))
-                actual_pitch = float(angles.get("wrist_pitch", self._current_joints.get("wrist_pitch", 58.19)))
+                positioned_via_ik = False
+                if not self._visual_servo_positioned or math.hypot(ex, ey) > 45.0:
+                    table_xy = self._project_detection_to_table_xy(telemetry, detection)
+                    if table_xy is not None:
+                        for pitch_deg in (-75.0, -60.0, -45.0):
+                            try:
+                                ik = self.kin.inverse_kinematics(
+                                    table_xy[0],
+                                    table_xy[1],
+                                    0.14,
+                                    pitch_deg=pitch_deg,
+                                )
+                                gripper_val = float(
+                                    self._current_joints.get("gripper", self.poses["LOOKOUT"]["gripper"])
+                                )
+                                self._current_joints = ik.to_dict()
+                                self._current_joints["gripper"] = gripper_val
+                                self._visual_servo_positioned = True
+                                positioned_via_ik = True
+                                break
+                            except ValueError:
+                                continue
 
-                if abs(ex) >= deadband_px:
-                    new_base = actual_base - ex * 0.03
-                    self._current_joints["base"] = max(self._min_base_deg, min(self._max_base_deg, new_base))
+                if not positioned_via_ik:
+                    angles = telemetry.get("state", {}).get("angles", {})
+                    actual_base = float(angles.get("base", self._current_joints.get("base", 0.0)))
+                    actual_pitch = float(angles.get("wrist_pitch", self._current_joints.get("wrist_pitch", 58.19)))
 
-                if abs(ey) >= deadband_px:
-                    wrist_cfg = self.config.get("servos", {}).get("wrist_pitch", {})
-                    wp_min = float(wrist_cfg.get("angle_min", 0.0))
-                    wp_max = float(wrist_cfg.get("angle_max", 90.0))
-                    new_pitch = actual_pitch + ey * 0.03
-                    self._current_joints["wrist_pitch"] = max(wp_min, min(wp_max, new_pitch))
+                    if abs(ex) >= deadband_px:
+                        new_base = actual_base - ex * 0.03
+                        self._current_joints["base"] = max(self._min_base_deg, min(self._max_base_deg, new_base))
+
+                    if abs(ey) >= deadband_px:
+                        wrist_cfg = self.config.get("servos", {}).get("wrist_pitch", {})
+                        wp_min = float(wrist_cfg.get("angle_min", 0.0))
+                        wp_max = float(wrist_cfg.get("angle_max", 90.0))
+                        new_pitch = actual_pitch + ey * 0.03
+                        self._current_joints["wrist_pitch"] = max(wp_min, min(wp_max, new_pitch))
             elif (now - self._last_detection_at) > 2.5:
                 logger.warning("VISUAL_SERVO lost target for >2.5s; returning to LOOKOUT.")
                 self.target_table_xyz = None
@@ -494,17 +557,26 @@ class ManipulatorFSM:
             return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
         if self.state == ArmState.LASER_GRASP:
+            now = time.monotonic()
             if self._grasp_step == 0:
+                if distance_mm is None:
+                    logger.warning("LASER_GRASP lost rangefinder telemetry (distance_mm=None); aborting to LOOKOUT.")
+                    self.target_table_xyz = None
+                    self.target_ray_dir = None
+                    self.deliver_palm_xyz = None
+                    self.transition(ArmState.LOOKOUT)
+                    return {"cmd": "move_pose", "pose": "LOOKOUT"}
                 if distance_mm <= self.grasp_dist_mm:
                     self._grasp_step = 1
-                    self._state_entered_at = time.monotonic()
-                elif (time.monotonic() - self._state_entered_at) > 3.0:
+                    self._state_entered_at = now
+                elif (now - self._state_entered_at) > 3.0:
                     logger.warning(
                         "LASER_GRASP timed out (distance=%.1f mm > %.1f mm); returning to LOOKOUT.",
                         distance_mm,
                         self.grasp_dist_mm,
                     )
                     self.target_table_xyz = None
+                    self.target_ray_dir = None
                     self.deliver_palm_xyz = None
                     self.transition(ArmState.LOOKOUT)
                     return {"cmd": "move_pose", "pose": "LOOKOUT"}
@@ -518,8 +590,11 @@ class ManipulatorFSM:
                         fx, fy, fz = self.kin.forward_kinematics(b, s, e, w)
                         self._grasp_xyz = [fx, fy, fz]
                         self._grasp_pitch_deg = 90.0 - s - e - w
+                        self._last_grasp_tick = now
 
-                    self._grasp_xyz[2] = max(0.01, self._grasp_xyz[2] - 0.005)
+                    dt = min(0.2, max(0.0, now - self._last_grasp_tick))
+                    self._last_grasp_tick = now
+                    self._grasp_xyz[2] = max(0.02, self._grasp_xyz[2] - self._grasp_descent_speed_m_s * dt)
                     try:
                         ik = self.kin.inverse_kinematics(
                             self._grasp_xyz[0],
@@ -535,12 +610,14 @@ class ManipulatorFSM:
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}
             elif self._grasp_step == 1:
                 self._current_joints["gripper"] = self._gripper_close_deg
-                if (time.monotonic() - self._state_entered_at) > 0.8:
+                if (now - self._state_entered_at) > 0.8:
                     self._grasp_step = 2
+                    self._grasp_lift_at = now
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}
             else:
                 self._current_joints["shoulder"] = float(self.poses["LOOKOUT"]["shoulder"])
-                self.transition(ArmState.DELIVER)
+                if self._angles_reached(telemetry, self._current_joints, ("shoulder",), tol_deg=3.0) or (now - self._grasp_lift_at) > 2.0:
+                    self.transition(ArmState.DELIVER)
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
         if self.state == ArmState.DELIVER:

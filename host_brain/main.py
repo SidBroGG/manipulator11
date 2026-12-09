@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 import time
 from typing import Any, Dict, Optional
 
@@ -45,6 +46,8 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
     mock_triggered = False
     telemetry: Optional[Dict[str, Any]] = None
     lookout_frame_idx = 0
+    no_frame_interval_s = max(0.02, 1.0 / max(1.0, float(net.get("video_fps", 20))))
+    last_no_frame_req_at = 0.0
     try:
         while True:
             if telemetry is None:
@@ -90,21 +93,36 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                     if not hand_detected and (lookout_frame_idx % 4 == 0):
                         person_detection = vision.detect_person(frame)
                     lookout_frame_idx += 1
-                elif fsm.state in (ArmState.SLEW_SEARCH, ArmState.VISUAL_SERVO):
+                elif fsm.state == ArmState.SLEW_SEARCH:
                     candidates = vision.detect_target_objects(frame)
-                    detection = next(
-                        (det for det in candidates if fsm.is_detection_reachable(telemetry, det)),
-                        None,
-                    )
+                    detection = fsm.select_best_detection(telemetry, candidates)
+                elif fsm.state == ArmState.VISUAL_SERVO:
+                    candidates = vision.detect_target_objects(frame)
+                    if candidates:
+                        detection = min(
+                            candidates,
+                            key=lambda d: math.hypot(d.error_px[0], d.error_px[1]),
+                        )
 
             if mock and not mock_triggered and fsm.state == ArmState.LOOKOUT:
                 gesture = PointingGestureResult(
-                    table_target_xyz=(0.20, 0.04, 0.0),
-                    palm_deliver_xyz=(0.18, -0.08, 0.18),
+                    table_target_xyz=(0.28, 0.04, 0.0),
+                    palm_deliver_xyz=(0.24, -0.08, 0.18),
                     confidence=1.0,
+                    ray_dir_xyz=(0.7, 0.1, -0.7),
+                    target_base_deg=math.degrees(math.atan2(0.04, 0.28)),
                 )
                 hand_detected = True
                 mock_triggered = True
+
+            if frame is None:
+                if not no_gui and (cv2.waitKey(1) & 0xFF == ord("q")):
+                    break
+                now = time.monotonic()
+                if (now - last_no_frame_req_at) < no_frame_interval_s and gesture is None:
+                    time.sleep(0.01)
+                    continue
+                last_no_frame_req_at = now
 
             cmd = fsm.step(
                 telemetry,
@@ -132,8 +150,6 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                 cv2.imshow("6-DOF Manipulator Vision", frame)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
                     break
-            elif frame is None:
-                time.sleep(0.005)
     except KeyboardInterrupt:
         logger.info("Interrupted by user; requesting safe PARK shutdown.")
     finally:

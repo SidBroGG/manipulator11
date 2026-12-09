@@ -40,11 +40,11 @@
   "servos": {
     "shoulder_b": {
       "gpio": 19,
-      "us_min": 1300,
-      "us_max": 500,
+      "us_min": 500,
+      "us_max": 1300,
       "angle_min": 0.0,
       "angle_max": 90.0,
-      "inverted": true,
+      "inverted": false,
       "load_bearing": true
     },
     "elbow": {

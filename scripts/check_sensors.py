@@ -281,14 +281,6 @@ def _run_session(
     t_start = time.monotonic()
 
     if not remote:
-        if check_rf and not live:
-            rf_report = _run_rf_only(
-                lambda i: (rf.set_mock_distance_mm(120.0 + (i % 5) * 2.0) if mock else None) or rf.read_mm(),  # type: ignore[union-attr]
-                samples,
-                interval_s,
-                False,
-                lambda: None,
-            ) if False else None
         if check_rf:
             if not live:
                 rf_report = check_rangefinder_local(config, samples=samples, interval_s=interval_s, mock=mock)
@@ -373,7 +365,7 @@ def _run_session(
         waiting_img = np.zeros((vid_h, vid_w, 3), dtype=np.uint8)
         cv2.putText(waiting_img, f"Waiting for video: tcp://{rpi_host}:{video_port}", (24, vid_h // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 255), 2, cv2.LINE_AA)
 
-    max_frames = frames if not live else frames
+    max_frames = frames
     try:
         while max_frames <= 0 or len(sizes) < max_frames:
             now = time.monotonic()

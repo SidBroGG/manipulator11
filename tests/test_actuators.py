@@ -22,9 +22,13 @@ class TestActuators(unittest.TestCase):
 
     def test_angle_to_pulsewidth_and_shoulder_inversion(self) -> None:
         cfg_b = self.config["servos"]["shoulder_b"]
-        # At 0 deg, shoulder_b (inverted) is us_max; at angle_max, it is us_min
-        self.assertEqual(angle_to_pulsewidth(0.0, cfg_b), cfg_b["us_max"])
-        self.assertEqual(angle_to_pulsewidth(cfg_b["angle_max"], cfg_b), cfg_b["us_min"])
+        self.assertFalse(cfg_b.get("inverted", False))
+        self.assertEqual(angle_to_pulsewidth(0.0, cfg_b), cfg_b["us_min"])
+        self.assertEqual(angle_to_pulsewidth(cfg_b["angle_max"], cfg_b), cfg_b["us_max"])
+
+        cfg_inv = {**cfg_b, "inverted": True}
+        self.assertEqual(angle_to_pulsewidth(0.0, cfg_inv), cfg_inv["us_max"])
+        self.assertEqual(angle_to_pulsewidth(cfg_inv["angle_max"], cfg_inv), cfg_inv["us_min"])
 
     def test_angle_to_steps_microstep_1_and_soft_limits(self) -> None:
         scfg = self.config["stepper"]
@@ -145,6 +149,46 @@ class TestActuators(unittest.TestCase):
         ctrl.safe_park_and_shutdown(timeout_s=0.0)
         ctrl.safe_park_and_shutdown(timeout_s=0.0)
         self.assertEqual(pi.stop_calls, 1)
+
+    def test_startup_reads_active_pulsewidths_without_jerking_to_park(self) -> None:
+        mock_pi = MockPigpio()
+        sh_cfg = self.config["servos"]["shoulder_b"]
+        sh_gpio = int(sh_cfg["gpio"])
+        active_pw = angle_to_pulsewidth(45.0, sh_cfg)
+        mock_pi.set_servo_pulsewidth(sh_gpio, active_pw)
+
+        ctrl = ActuatorController(
+            self.config, mock=True, pi_factory=lambda: mock_pi, register_signals=False
+        )
+        # Must preserve active 45 deg instead of jumping to PARK (0 deg)
+        self.assertAlmostEqual(ctrl.get_state()["angles"]["shoulder"], 45.0, places=1)
+        self.assertEqual(mock_pi.get_servo_pulsewidth(sh_gpio), active_pw)
+        ctrl.safe_park_and_shutdown(timeout_s=2.0)
+
+    def test_stepper_decelerates_to_zero_before_reversing_direction(self) -> None:
+        mock_pi = MockPigpio()
+        ctrl = ActuatorController(
+            self.config, mock=True, pi_factory=lambda: mock_pi, register_signals=False
+        )
+        ctrl.set_targets({"base": 45.0}, from_host=True)
+        for _ in range(15):
+            ctrl.step_tick(0.02)
+        self.assertGreater(ctrl._step_velocity, 0.0)
+        self.assertEqual(ctrl._step_direction, 1)
+
+        # Reverse target mid-flight: velocity must decelerate to 0 before direction flips to -1
+        ctrl.set_targets({"base": -45.0}, from_host=True)
+        prev_vel = ctrl._step_velocity
+        reversed_cleanly = False
+        for _ in range(40):
+            ctrl.step_tick(0.02)
+            if ctrl._step_direction == -1:
+                reversed_cleanly = True
+                break
+            self.assertLessEqual(ctrl._step_velocity, prev_vel)
+            prev_vel = ctrl._step_velocity
+        self.assertTrue(reversed_cleanly)
+        ctrl.safe_park_and_shutdown(timeout_s=1.0)
 
 
 if __name__ == "__main__":

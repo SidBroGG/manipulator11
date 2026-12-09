@@ -137,16 +137,15 @@ class TestCalibrateServos(unittest.TestCase):
         # Ensure multiple intermediate steps occurred when returning to PARK
         self.assertGreater(len(writes_b), 20)
 
-    def test_set_min_max_respects_inverted_shoulder_b(self) -> None:
+    def test_set_min_max_updates_bounds_directly(self) -> None:
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_cfg = Path(tmpdir) / "config.json"
             tmp_cfg.write_text(json.dumps(self.config), encoding="utf-8")
 
-            # shoulder_b is inverted=True: move -100 (to angle_min -> us_max), set_min,
-            # move -500 (to angle_max -> us_min), set_max, save, quit
-            commands = iter(["-100", "set_min", "-500", "set_max", "save", "quit"])
+            # Move +100 (to 600), set_min, move +500 (to 1100), set_max, save, quit
+            commands = iter(["+100", "set_min", "+500", "set_max", "save", "quit"])
             mock_pi = RecordingMockPigpio()
             park_us = park_targets_us(self.config["servos"], self.config["poses"]["PARK"])
 
@@ -158,8 +157,8 @@ class TestCalibrateServos(unittest.TestCase):
                 calibrate(str(tmp_cfg), mock=True, speed_us_s=400.0)
 
             saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
-            self.assertEqual(saved["servos"]["shoulder_b"]["us_max"], park_us["shoulder_b"] - 100)
-            self.assertEqual(saved["servos"]["shoulder_b"]["us_min"], park_us["shoulder_b"] - 600)
+            self.assertEqual(saved["servos"]["shoulder_b"]["us_min"], park_us["shoulder_b"] + 100)
+            self.assertEqual(saved["servos"]["shoulder_b"]["us_max"], park_us["shoulder_b"] + 600)
 
     def test_calibrate_raises_when_config_missing(self) -> None:
         import tempfile
@@ -204,7 +203,7 @@ class TestCalibrateServos(unittest.TestCase):
             )
 
     def test_shoulder_b_holds_pwm_on_startup_and_during_motion(self) -> None:
-        commands = iter(["-100", "quit"])
+        commands = iter(["+100", "quit"])
         mock_pi = RecordingMockPigpio()
         park_us = park_targets_us(self.config["servos"], self.config["poses"]["PARK"])
         gpio_b = int(self.config["servos"]["shoulder_b"]["gpio"])
@@ -217,9 +216,9 @@ class TestCalibrateServos(unittest.TestCase):
             calibrate(str(CONFIG_PATH), mock=True, speed_us_s=400.0)
 
         writes_b = mock_pi.history[gpio_b]
-        # On startup: shoulder_b holds PARK; during -100 move it reaches park-100; ends at 0 on shutdown
+        # On startup: shoulder_b holds PARK; during +100 move it reaches park+100; ends at 0 on shutdown
         self.assertEqual(writes_b[0], park_us["shoulder_b"])
-        self.assertIn(park_us["shoulder_b"] - 100, writes_b)
+        self.assertIn(park_us["shoulder_b"] + 100, writes_b)
         self.assertNotIn(0, writes_b[:-1])
         self.assertEqual(writes_b[-1], 0)
 

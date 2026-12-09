@@ -124,6 +124,10 @@ class VisionPipeline:
         self._person_conf = float(vis_cfg.get("person_conf", 0.4))
         self._gesture_confirm_frames = max(1, int(vis_cfg.get("gesture_confirm_frames", 4)))
         self._gesture_streak = 0
+        self._origin_window: list[np.ndarray] = []
+        self._ray_window: list[np.ndarray] = []
+        self._cam_ray_window: list[Tuple[float, float, float]] = []
+        self._wrist_x_window: list[float] = []
         self._last_ts_ms = 0
         self._last_hand_landmarks: Optional[list[Tuple[float, float]]] = None
         self._last_gesture_hit: Optional[Tuple[float, float, float]] = None
@@ -206,6 +210,13 @@ class VisionPipeline:
         """Return True if a hand was detected in the most recent frame."""
         return self._last_hand_landmarks is not None
 
+    def _reset_gesture_window(self) -> None:
+        self._gesture_streak = 0
+        self._origin_window.clear()
+        self._ray_window.clear()
+        self._cam_ray_window.clear()
+        self._wrist_x_window.clear()
+
     def detect_pointing_gesture(
         self,
         bgr_frame: np.ndarray,
@@ -220,7 +231,7 @@ class VisionPipeline:
         self._last_cam_ray = None
         self._last_target_base_deg = None
         if self._hand_landmarker is None or cv2 is None:
-            self._gesture_streak = 0
+            self._reset_gesture_window()
             return None
 
         rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
@@ -230,13 +241,19 @@ class VisionPipeline:
 
         result = self._hand_landmarker.detect_for_video(mp_image, ts_ms)
         if not result.hand_landmarks:
-            self._gesture_streak = 0
+            self._reset_gesture_window()
             return None
 
         lm = result.hand_landmarks[0]
         self._last_hand_landmarks = [(float(p.x), float(p.y)) for p in lm]
-        if not is_pointing_gesture(lm):
-            self._gesture_streak = 0
+
+        wlm = None
+        if getattr(result, "hand_world_landmarks", None):
+            wlm = result.hand_world_landmarks[0]
+
+        gesture_lm = wlm if (wlm is not None and len(wlm) >= 21) else lm
+        if not is_pointing_gesture(gesture_lm):
+            self._reset_gesture_window()
             self._last_gesture_status = "not_pointing"
             return None
 
@@ -247,10 +264,6 @@ class VisionPipeline:
 
         tx_scale = 2.0 * math.tan(math.radians(self.hfov_deg) / 2.0)
         ty_scale = 2.0 * math.tan(math.radians(self.vfov_deg) / 2.0)
-
-        wlm = None
-        if getattr(result, "hand_world_landmarks", None):
-            wlm = result.hand_world_landmarks[0]
 
         # Estimate hand depth Z_c (meters from camera) using metric palm size vs angular span
         z_cam_dist = 0.70
@@ -297,14 +310,17 @@ class VisionPipeline:
         ray_dir = dx_cam * x_cam_w + dy_cam * y_cam_w + dz_cam * z_cam_w
         norm = np.linalg.norm(ray_dir)
         if norm < 1e-6:
-            self._gesture_streak = 0
+            self._reset_gesture_window()
             self._last_gesture_status = "ray_missed"
             return None
-        ray_dir /= norm
+        ray_dir = ray_dir / norm
 
         cam_norm = math.sqrt(dx_cam * dx_cam + dy_cam * dy_cam + dz_cam * dz_cam)
         if cam_norm > 1e-6:
-            self._last_cam_ray = (dx_cam / cam_norm, dy_cam / cam_norm, dz_cam / cam_norm)
+            cam_ray = (dx_cam / cam_norm, dy_cam / cam_norm, dz_cam / cam_norm)
+            self._last_cam_ray = cam_ray
+        else:
+            cam_ray = (0.0, 0.0, 0.0)
 
         u_mcp = (float(mcp.x) - 0.5) * tx_scale
         v_mcp = (float(mcp.y) - 0.5) * ty_scale
@@ -315,9 +331,43 @@ class VisionPipeline:
             + (v_mcp * z_cam_dist) * y_cam_w
             + z_cam_dist * z_cam_w
         )
-        hit = intersect_ray_with_table_z0(finger_origin, ray_dir, min_dist=0.05, max_dist=2.5)
+
+        # Check direction stability across the confirmation window (<= 25 deg spread)
+        if self._ray_window:
+            ref_ray = np.median(np.stack(self._ray_window), axis=0)
+            ref_norm = float(np.linalg.norm(ref_ray))
+            if ref_norm > 1e-6:
+                cos_sim = float(np.dot(ray_dir, ref_ray / ref_norm))
+                if cos_sim < math.cos(math.radians(25.0)):
+                    self._reset_gesture_window()
+
+        self._origin_window.append(finger_origin)
+        self._ray_window.append(ray_dir)
+        self._cam_ray_window.append(cam_ray)
+        self._wrist_x_window.append(float(wrist.x))
+        self._gesture_streak = len(self._ray_window)
+
+        if self._gesture_streak < self._gesture_confirm_frames:
+            self._last_gesture_status = f"confirming ({self._gesture_streak}/{self._gesture_confirm_frames})"
+            return None
+
+        med_origin = np.median(np.stack(self._origin_window), axis=0)
+        med_ray = np.median(np.stack(self._ray_window), axis=0)
+        med_norm = float(np.linalg.norm(med_ray))
+        if med_norm < 1e-6:
+            self._reset_gesture_window()
+            self._last_gesture_status = "ray_missed"
+            return None
+        med_ray = med_ray / med_norm
+
+        med_cam_ray = tuple(
+            float(v) for v in np.median(np.array(self._cam_ray_window, dtype=float), axis=0)
+        )
+        med_wrist_x = float(np.median(np.array(self._wrist_x_window, dtype=float)))
+
+        hit = intersect_ray_with_table_z0(med_origin, med_ray, min_dist=0.05, max_dist=2.5)
         if hit is None:
-            self._gesture_streak = 0
+            self._reset_gesture_window()
             self._last_gesture_status = "ray_missed"
             return None
 
@@ -325,48 +375,43 @@ class VisionPipeline:
         r_hit = math.hypot(hit[0], hit[1])
         if r_hit > 0.55:
             # Monocular Z from hand_world_landmarks can point away from the camera, sending the
-            # Z=0 intersection far past the workspace and skewing the base angle. Fall back to
-            # the hand's bearing in the camera frame + 2D finger lead at workspace radius 0.24 m.
+            # Z=0 intersection far past the workspace. Compute target_base_deg from hand bearing
+            # and full-range 2D finger vector within stepper soft limits.
             stepper_cfg = self.config.get("stepper", {})
+            geom_cfg = self.config.get("geometry", {})
             min_base = float(stepper_cfg.get("min_angle_deg", -90.0))
             max_base = float(stepper_cfg.get("max_angle_deg", 90.0))
-            dx_2d_norm = dx_cam / max(1e-6, math.hypot(dx_cam, dy_cam))
-            hand_bearing_deg = base_deg - math.degrees(math.atan(u_mcp))
-            lead_deg = -dx_2d_norm * 15.0
+            hand_bearing_deg = math.degrees(math.atan2(med_origin[1], med_origin[0]))
+            lead_deg = math.degrees(math.atan2(-med_cam_ray[0], max(1e-3, med_cam_ray[1])))
             proj_base_deg = max(min_base, min(max_base, hand_bearing_deg + lead_deg))
             proj_rad = math.radians(proj_base_deg)
-            r_ws = 0.24
+            r_ws = max(0.28, min(0.36, float(geom_cfg.get("L1_m", 0.135)) + float(geom_cfg.get("L2_m", 0.138)) + 0.03))
             hit = (r_ws * math.cos(proj_rad), r_ws * math.sin(proj_rad), 0.0)
-            # Aim ray inward/along table toward projected target so SLEW_SEARCH sweeps valid IK
-            inward = np.array([hit[0] - finger_origin[0], hit[1] - finger_origin[1], -finger_origin[2]], dtype=float)
-            in_norm = np.linalg.norm(inward)
+            inward = np.array([hit[0] - med_origin[0], hit[1] - med_origin[1], -med_origin[2]], dtype=float)
+            in_norm = float(np.linalg.norm(inward))
             if in_norm > 1e-6:
-                ray_dir = inward / in_norm
+                med_ray = inward / in_norm
 
         target_base_deg = math.degrees(math.atan2(hit[1], hit[0]))
         self._last_target_base_deg = target_base_deg
-
-        self._gesture_streak += 1
         self._last_gesture_hit = hit
-        if self._gesture_streak < self._gesture_confirm_frames:
-            self._last_gesture_status = f"confirming ({self._gesture_streak}/{self._gesture_confirm_frames})"
-            return None
-
         self._last_gesture_status = "hit"
-        self._gesture_streak = 0
+        self._last_cam_ray = med_cam_ray
+        self._reset_gesture_window()
+
         logger.info(
             "Pointing gesture confirmed: base=%.1f cam_pitch=%.1f z_cam=%.2fm origin=(%.3f,%.3f,%.3f) "
             "cam_ray=%s ray=(%.3f,%.3f,%.3f) raw_hit=(%.3f,%.3f,%.3f) hit=(%.3f,%.3f,%.3f) target_base=%.1f",
             base_deg,
             camera_pitch_deg,
             z_cam_dist,
-            finger_origin[0],
-            finger_origin[1],
-            finger_origin[2],
-            tuple(round(v, 2) for v in self._last_cam_ray) if self._last_cam_ray else None,
-            ray_dir[0],
-            ray_dir[1],
-            ray_dir[2],
+            med_origin[0],
+            med_origin[1],
+            med_origin[2],
+            tuple(round(v, 2) for v in med_cam_ray),
+            med_ray[0],
+            med_ray[1],
+            med_ray[2],
             raw_hit[0],
             raw_hit[1],
             raw_hit[2],
@@ -377,7 +422,7 @@ class VisionPipeline:
         )
 
         local_dx = 0.05
-        local_dy = -(float(wrist.x) - 0.5) * 0.3
+        local_dy = -(med_wrist_x - 0.5) * 0.3
         palm_xyz = (
             float(cam_origin[0] + local_dx * cb - local_dy * sb),
             float(cam_origin[1] + local_dx * sb + local_dy * cb),
@@ -387,8 +432,8 @@ class VisionPipeline:
             table_target_xyz=hit,
             palm_deliver_xyz=palm_xyz,
             confidence=0.9,
-            ray_dir_xyz=(float(ray_dir[0]), float(ray_dir[1]), float(ray_dir[2])),
-            cam_ray_xyz=self._last_cam_ray,
+            ray_dir_xyz=(float(med_ray[0]), float(med_ray[1]), float(med_ray[2])),
+            cam_ray_xyz=med_cam_ray,
             target_base_deg=target_base_deg,
         )
 
@@ -433,8 +478,7 @@ class VisionPipeline:
                             label="yolo_obj",
                         )
                     )
-            if detections:
-                return detections
+            return detections
 
         if cv2 is None:
             return detections
