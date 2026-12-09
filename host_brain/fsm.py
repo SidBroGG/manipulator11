@@ -78,7 +78,7 @@ class ManipulatorFSM:
         self._deliver_open_at: float = 0.0
         self._slew_search_speed_m_s = float(vis_cfg.get("slew_search_speed_m_s", 0.08))
         self._slew_search_range_m = float(vis_cfg.get("slew_search_range_m", 1.0))
-        self._slew_search_timeout_s = float(vis_cfg.get("slew_search_timeout_s", 5.0))
+        self._slew_search_timeout_s = float(vis_cfg.get("slew_search_timeout_s", 15.0))
         self._slew_search_settle_s = float(vis_cfg.get("slew_search_settle_s", 0.4))
         self._last_slew_tick: float = time.monotonic()
         self._slew_offset_m: float = 0.0

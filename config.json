@@ -6,7 +6,7 @@
     "L3_m": 0.154
   },
   "network": {
-    "rpi_host": "192.168.50.64",
+    "rpi_host": "10.127.199.113",
     "cmd_port": 5555,
     "video_port": 5556,
     "video_width": 640,
@@ -110,6 +110,28 @@
     "hand_landmarker_model": "models/hand_landmarker.task",
     "yolo_model": "yolo26n.pt",
     "yolo_conf": 0.25,
+    "slew_search_timeout_s": 15.0,
+    "yolo_classes": [
+      "sports ball",
+      "bottle",
+      "cup",
+      "fork",
+      "spoon",
+      "banana",
+      "apple",
+      "sandwich",
+      "orange",
+      "broccoli",
+      "carrot",
+      "hot dog",
+      "donut",
+      "mouse",
+      "remote",
+      "cell phone",
+      "book",
+      "teddy bear",
+      "toothbrush"
+    ],
     "camera_hfov_deg": 54.0,
     "camera_vfov_deg": 41.0
   }

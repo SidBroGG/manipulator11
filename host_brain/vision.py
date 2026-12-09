@@ -175,9 +175,31 @@ class VisionPipeline:
             from ultralytics import YOLO  # type: ignore
 
             self._yolo = YOLO(resolved)
+            self._yolo_classes = self._resolve_yolo_classes(self._yolo_classes)
             logger.info("Loaded Ultralytics model %s.", resolved)
         except Exception as exc:
             logger.info("YOLO unavailable (%s); using OpenCV contour detector.", exc)
+
+    def _resolve_yolo_classes(self, raw_classes: Any) -> Optional[list[int]]:
+        """Normalize configured YOLO class IDs or names into integer class IDs."""
+        if raw_classes is None or self._yolo is None:
+            return None
+        names = getattr(self._yolo, "names", None) or {}
+        name_to_id = {
+            str(name).strip().lower(): int(cls_id)
+            for cls_id, name in names.items()
+        }
+        resolved: list[int] = []
+        for item in raw_classes:
+            if isinstance(item, int) and not isinstance(item, bool):
+                resolved.append(item)
+            elif isinstance(item, str):
+                key = item.strip().lower().replace("_", " ")
+                if key in name_to_id:
+                    resolved.append(name_to_id[key])
+                else:
+                    logger.warning("Unknown YOLO class name in config: %r", item)
+        return resolved
 
     @property
     def hand_detected(self) -> bool:
