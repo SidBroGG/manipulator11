@@ -34,8 +34,8 @@
   "servos": {
     "shoulder_b": {
       "gpio": 19,
-      "us_min": 1461,
-      "us_max": 1461,
+      "us_min": 1300,
+      "us_max": 500,
       "angle_min": 0.0,
       "angle_max": 90.0,
       "inverted": true,
@@ -82,7 +82,7 @@
   "poses": {
     "PARK": {
       "base": 0.0,
-      "shoulder": 90.0,
+      "shoulder": 0.0,
       "elbow": 0.0,
       "wrist_pitch": 0.0,
       "wrist_roll": 90.0,
