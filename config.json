@@ -41,7 +41,7 @@
     "shoulder_b": {
       "gpio": 19,
       "us_min": 500,
-      "us_max": 1300,
+      "us_max": 1430,
       "angle_min": 0.0,
       "angle_max": 90.0,
       "inverted": false,
@@ -50,7 +50,7 @@
     "elbow": {
       "gpio": 13,
       "us_min": 1383,
-      "us_max": 2283,
+      "us_max": 2333,
       "angle_min": 0.0,
       "angle_max": 90.0,
       "inverted": false,
