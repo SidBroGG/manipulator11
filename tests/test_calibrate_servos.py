@@ -205,6 +205,31 @@ class TestCalibrateServos(unittest.TestCase):
                 angle_to_pulsewidth(expected_elbow, self.config["servos"]["elbow"]),
             )
 
+    def test_shoulder_b_disabled_when_idle_and_active_during_motion(self) -> None:
+        commands = iter(["+100", "quit"])
+        mock_pi = RecordingMockPigpio()
+        park_us = park_targets_us(self.config["servos"], self.config["poses"]["PARK"])
+        gpio_a = int(self.config["servos"]["shoulder_a"]["gpio"])
+        gpio_b = int(self.config["servos"]["shoulder_b"]["gpio"])
+
+        with (
+            patch("scripts.calibrate_servos.MockPigpio", return_value=mock_pi),
+            patch("builtins.input", side_effect=lambda _prompt="": next(commands)),
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            calibrate(str(CONFIG_PATH), mock=True, speed_us_s=400.0)
+
+        writes_a = mock_pi.history[gpio_a]
+        writes_b = mock_pi.history[gpio_b]
+        # On startup: shoulder_a holds PARK, shoulder_b is disabled (0)
+        self.assertEqual(writes_a[0], park_us["shoulder_a"])
+        self.assertEqual(writes_b[0], 0)
+        # During +100 move: shoulder_b is active (>0) and then drops back to 0 when idle
+        self.assertIn(park_us["shoulder_b"] - 100, writes_b)
+        self.assertIn(0, writes_b[1:-1])
+        # Ends at 0 on shutdown
+        self.assertEqual(writes_b[-1], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
