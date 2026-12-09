@@ -318,6 +318,37 @@ class TestFSMAndVision(unittest.TestCase):
         self.fsm.step(telemetry, None, close_det)
         self.assertEqual(self.fsm.state, ArmState.LASER_GRASP)
 
+    def test_visual_servo_waits_for_angle_arrival_before_p_control(self) -> None:
+        self.fsm.transition(ArmState.VISUAL_SERVO)
+        slew_joints = self.fsm._solve_slew_pose(0.0)
+        self.assertIsNotNone(slew_joints)
+        telemetry_slew = {"distance_mm": 200.0, "state": {"angles": slew_joints}}
+
+        det_far = ObjectDetection(cx=320.0, cy=320.0, bbox=(300, 290, 340, 350), error_px=(60.0, 80.0))
+        cmd_ik = self.fsm.step(telemetry_slew, None, det_far)
+        self.assertTrue(self.fsm._visual_servo_positioned)
+        cam_pitch = self.kin.camera_pitch(
+            cmd_ik["joints"]["shoulder"], cmd_ik["joints"]["elbow"], cmd_ik["joints"]["wrist_pitch"]
+        )
+        self.assertLessEqual(cam_pitch, -65.0)
+        _, _, z_grip = self.kin.forward_kinematics(
+            cmd_ik["joints"]["base"], cmd_ik["joints"]["shoulder"], cmd_ik["joints"]["elbow"], cmd_ik["joints"]["wrist_pitch"]
+        )
+        self.assertGreaterEqual(z_grip, 0.08)
+
+        # Before arm reaches IK angles (>4 deg away), P-control must NOT modify joints
+        far_angles = dict(cmd_ik["joints"])
+        far_angles["shoulder"] = float(far_angles["shoulder"]) + 10.0
+        cmd_wait = self.fsm.step({"distance_mm": 200.0, "state": {"angles": far_angles}}, None, det_far)
+        self.assertEqual(cmd_wait["joints"]["base"], cmd_ik["joints"]["base"])
+        self.assertEqual(cmd_wait["joints"]["wrist_pitch"], cmd_ik["joints"]["wrist_pitch"])
+
+        # Once arm reaches IK angles (within 4 deg), P-control adjusts base and wrist_pitch
+        reached_angles = dict(cmd_ik["joints"])
+        cmd_p = self.fsm.step({"distance_mm": 200.0, "state": {"angles": reached_angles}}, None, det_far)
+        self.assertNotEqual(cmd_p["joints"]["base"], cmd_ik["joints"]["base"])
+        self.assertNotEqual(cmd_p["joints"]["wrist_pitch"], cmd_ik["joints"]["wrist_pitch"])
+
     def test_visual_servo_timeout_returns_to_lookout(self) -> None:
         self.fsm.transition(ArmState.VISUAL_SERVO)
         self.fsm._last_detection_at -= 3.0

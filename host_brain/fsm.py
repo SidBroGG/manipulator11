@@ -510,29 +510,53 @@ class ManipulatorFSM:
                     return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
                 positioned_via_ik = False
-                if not self._visual_servo_positioned or math.hypot(ex, ey) > 45.0:
+                if not self._visual_servo_positioned:
                     table_xy = self._project_detection_to_table_xy(telemetry, detection)
                     if table_xy is not None:
-                        for pitch_deg in (-75.0, -60.0, -45.0):
+                        tx, ty = table_xy
+                        r_obj = math.hypot(tx, ty)
+                        phi = math.atan2(ty, tx)
+                        for z_cam, cam_pitch in (
+                            (0.22, -75.0),
+                            (0.24, -75.0),
+                            (0.22, -80.0),
+                            (0.24, -70.0),
+                            (0.24, -65.0),
+                        ):
+                            r_cam = r_obj - z_cam / math.tan(math.radians(abs(cam_pitch)))
+                            if r_cam <= 0.08:
+                                continue
+                            cam_x = r_cam * math.cos(phi)
+                            cam_y = r_cam * math.sin(phi)
                             try:
-                                ik = self.kin.inverse_kinematics(
-                                    table_xy[0],
-                                    table_xy[1],
-                                    0.14,
-                                    pitch_deg=pitch_deg,
+                                ik = self.kin.inverse_kinematics_camera(
+                                    cam_x,
+                                    cam_y,
+                                    z_cam,
+                                    cam_pitch_deg=cam_pitch,
                                 )
-                                gripper_val = float(
-                                    self._current_joints.get("gripper", self.poses["LOOKOUT"]["gripper"])
-                                )
-                                self._current_joints = ik.to_dict()
-                                self._current_joints["gripper"] = gripper_val
-                                self._visual_servo_positioned = True
-                                positioned_via_ik = True
-                                break
                             except ValueError:
                                 continue
+                            _, _, z_grip = self.kin.forward_kinematics(
+                                ik.base, ik.shoulder, ik.elbow, ik.wrist_pitch
+                            )
+                            if z_grip < 0.08:
+                                continue
+                            gripper_val = float(
+                                self._current_joints.get("gripper", self.poses["LOOKOUT"]["gripper"])
+                            )
+                            self._current_joints = ik.to_dict()
+                            self._current_joints["gripper"] = gripper_val
+                            self._visual_servo_positioned = True
+                            positioned_via_ik = True
+                            break
 
-                if not positioned_via_ik:
+                if not positioned_via_ik and self._angles_reached(
+                    telemetry,
+                    self._current_joints,
+                    ("base", "shoulder", "elbow", "wrist_pitch"),
+                    tol_deg=4.0,
+                ):
                     angles = telemetry.get("state", {}).get("angles", {})
                     actual_base = float(angles.get("base", self._current_joints.get("base", 0.0)))
                     actual_pitch = float(angles.get("wrist_pitch", self._current_joints.get("wrist_pitch", 58.19)))
