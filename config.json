@@ -24,8 +24,7 @@
     "watchdog_timeout_s": 3,
     "control_hz": 50,
     "max_servo_speed_deg_s": 60.0,
-    "park_tolerance_deg": 1.5,
-    "grasp_descent_speed_m_s": 0.06
+    "park_tolerance_deg": 1.5
   },
   "stepper": {
     "gpio_step": 17,
@@ -116,9 +115,8 @@
   "vision": {
     "hand_landmarker_model": "models/hand_landmarker.task",
     "yolo_model": "yolo26n.pt",
-    "yolo_conf": 0.18,
+    "yolo_conf": 0.25,
     "slew_search_timeout_s": 15.0,
-    "slew_search_speed_deg_s": 12.0,
     "slew_search_cam_r_m": 0.23,
     "slew_search_cam_z_m": 0.24,
     "slew_search_cam_pitch_deg": -73.0,
@@ -140,7 +138,6 @@
       "remote",
       "cell phone",
       "book",
-      "scissors",
       "teddy bear",
       "toothbrush"
     ],

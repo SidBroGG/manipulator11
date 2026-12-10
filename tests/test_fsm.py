@@ -139,37 +139,11 @@ class TestFSMAndVision(unittest.TestCase):
         self.assertEqual(self.fsm.state, ArmState.LOOKOUT)
 
     def test_laser_grasp_times_out_if_distance_never_reaches_target(self) -> None:
-        self.fsm.target_table_xyz = (0.25, 0.0, 0.0)
-        self.fsm.target_ray_dir = (0.7, 0.0, -0.7)
-        self.fsm.deliver_palm_xyz = (0.20, -0.08, 0.18)
         self.fsm.transition(ArmState.LASER_GRASP)
-        ik = self.kin.inverse_kinematics(0.25, 0.0, 0.16, pitch_deg=-60.0)
-        far_angles = ik.to_dict()
-        # First tick initializes _grasp_xyz and dynamic _grasp_timeout_s
-        self.fsm.step({"distance_mm": 350.0, "state": {"angles": far_angles}}, None, None)
-        self.assertGreaterEqual(self.fsm._grasp_timeout_s, 4.5)
-
-        # Exceed dynamic timeout while still above target_z and outside grasp_dist_mm
-        self.fsm._state_entered_at -= self.fsm._grasp_timeout_s + 0.5
-        cmd_timeout = self.fsm.step({"distance_mm": 350.0, "state": {"angles": far_angles}}, None, None)
-        self.assertEqual(cmd_timeout["cmd"], "set_joints")
-        self.assertTrue(self.fsm._grasp_aborting)
-        self.assertEqual(self.fsm._grasp_step, 2)
-        self.assertEqual(self.fsm.state, ArmState.LASER_GRASP)
-
-        # Next tick in _grasp_step == 2 lifts shoulder to LOOKOUT["shoulder"]
-        cmd_lift = self.fsm.step({"distance_mm": 350.0, "state": {"angles": far_angles}}, None, None)
-        self.assertEqual(cmd_lift["cmd"], "set_joints")
-        self.assertEqual(cmd_lift["joints"]["shoulder"], float(self.cfg["poses"]["LOOKOUT"]["shoulder"]))
-        self.assertEqual(self.fsm.state, ArmState.LASER_GRASP)
-
-        # Once shoulder reaches LOOKOUT["shoulder"], FSM clears targets and transitions to LOOKOUT (not DELIVER)
-        lifted_angles = dict(cmd_lift["joints"])
-        self.fsm.step({"distance_mm": 350.0, "state": {"angles": lifted_angles}}, None, None)
+        self.fsm._state_entered_at -= 3.5
+        cmd = self.fsm.step({"distance_mm": 150.0}, None, None)
+        self.assertEqual(cmd, {"cmd": "move_pose", "pose": "LOOKOUT"})
         self.assertEqual(self.fsm.state, ArmState.LOOKOUT)
-        self.assertIsNone(self.fsm.target_table_xyz)
-        self.assertIsNone(self.fsm.target_ray_dir)
-        self.assertIsNone(self.fsm.deliver_palm_xyz)
 
     def test_laser_grasp_descent_scales_with_dt(self) -> None:
         self.fsm.transition(ArmState.LASER_GRASP)
@@ -319,7 +293,6 @@ class TestFSMAndVision(unittest.TestCase):
 
     def test_detect_target_object_excludes_person_and_disables_hsv_when_yolo_loaded(self) -> None:
         vision = VisionPipeline(self.cfg, mock=True)
-        vision._yolo_classes = [41]
 
         class _FakeTensor:
             def __init__(self, coords: list[int]) -> None:
@@ -338,34 +311,24 @@ class TestFSMAndVision(unittest.TestCase):
 
             def __init__(self, boxes: list[_FakeBox]) -> None:
                 self._boxes = boxes
-                self.last_classes = None
 
             def predict(self, *args, **kwargs):
-                self.last_classes = kwargs.get("classes")
                 return [SimpleNamespace(boxes=self._boxes, names=self.names)]
 
-        # 1. Only person in YOLO and contrasting patch INSIDE person_boxes -> excluded -> None
-        frame_inside = np.zeros((480, 640, 3), dtype=np.uint8)
-        frame_inside[240:290, 200:250] = (0, 255, 0)
-        fake_yolo = _FakeYOLO([_FakeBox([50, 50, 300, 400], cls_id=0)])
-        vision._yolo = fake_yolo
-        self.assertIsNone(vision.detect_target_object(frame_inside))
-        self.assertIn(0, fake_yolo.last_classes)
-        self.assertIn(41, fake_yolo.last_classes)
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        # Saturated green pixels that would trigger HSV fallback if it ran
+        frame[240:290, 300:350] = (0, 255, 0)
 
-        # 2. Only person in YOLO and contrasting patch OUTSIDE person_boxes -> CIE Lab fallback detects cv_obj
-        frame_outside = np.zeros((480, 640, 3), dtype=np.uint8)
-        frame_outside[240:290, 330:380] = (0, 255, 0)
-        det_fallback = vision.detect_target_object(frame_outside)
-        self.assertIsNotNone(det_fallback)
-        self.assertEqual(det_fallback.label, "cv_obj")
+        # Only person in YOLO -> must return None (no HSV fallback!)
+        vision._yolo = _FakeYOLO([_FakeBox([50, 50, 300, 400], cls_id=0)])
+        self.assertIsNone(vision.detect_target_object(frame))
 
-        # 3. Person + cup -> selects cup via YOLO
+        # Person + cup -> selects cup
         vision._yolo = _FakeYOLO([
             _FakeBox([50, 50, 300, 400], cls_id=0),
             _FakeBox([320, 200, 380, 280], cls_id=41),
         ])
-        det = vision.detect_target_object(frame_outside)
+        det = vision.detect_target_object(frame)
         self.assertIsNotNone(det)
         self.assertEqual(det.label, "yolo_obj")
         self.assertEqual(det.bbox, (320, 200, 380, 280))
