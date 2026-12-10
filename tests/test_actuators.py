@@ -190,6 +190,28 @@ class TestActuators(unittest.TestCase):
         self.assertTrue(reversed_cleanly)
         ctrl.safe_park_and_shutdown(timeout_s=1.0)
 
+    def test_startup_handles_pigpio_not_in_use_error(self) -> None:
+        import types
+        from unittest.mock import patch
+
+        class FakePigpioError(Exception):
+            pass
+
+        class RaisingMockPigpio(MockPigpio):
+            def get_servo_pulsewidth(self, gpio: int) -> int:
+                if gpio not in self.pulsewidths:
+                    raise FakePigpioError("GPIO is not in use for servo pulses")
+                return super().get_servo_pulsewidth(gpio)
+
+        fake_pigpio = types.SimpleNamespace(OUTPUT=1, error=FakePigpioError)
+        mock_pi = RaisingMockPigpio()
+        with patch("rpi_client.actuators.pigpio", fake_pigpio):
+            ctrl = ActuatorController(
+                self.config, mock=True, pi_factory=lambda: mock_pi, register_signals=False
+            )
+            self.assertTrue(ctrl.is_at_pose("PARK"))
+            ctrl.safe_park_and_shutdown(timeout_s=1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

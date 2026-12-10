@@ -163,11 +163,20 @@ class ActuatorController:
 
         # Start from active pigpio pulsewidths if already running to avoid jerking to PARK
         park_pose = self.poses_cfg["PARK"]
+        pigpio_error = getattr(pigpio, "error", None)
         self._current_angles: Dict[str, float] = {}
         for axis in self.SERVO_AXES:
             cfg = self._servo_cfg_for_axis(axis)
             gpio = int(cfg["gpio"])
-            active_pw = int(self.pi.get_servo_pulsewidth(gpio)) if hasattr(self.pi, "get_servo_pulsewidth") else 0
+            active_pw = 0
+            if hasattr(self.pi, "get_servo_pulsewidth"):
+                try:
+                    active_pw = int(self.pi.get_servo_pulsewidth(gpio))
+                except Exception as exc:
+                    if pigpio_error is not None and isinstance(exc, pigpio_error):
+                        active_pw = 0
+                    else:
+                        raise
             if 500 <= active_pw <= 2500:
                 self._current_angles[axis] = pulsewidth_to_angle(active_pw, cfg)
             else:
