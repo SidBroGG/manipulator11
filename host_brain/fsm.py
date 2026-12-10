@@ -77,6 +77,7 @@ class ManipulatorFSM:
         self._grasp_pitch_deg: float = -75.0
         self._last_grasp_tick: float = time.monotonic()
         self._grasp_lift_at: float = time.monotonic()
+        self._grasp_close_reached_at: Optional[float] = None
         self._grasp_descent_speed_m_s = float(config.get("safety", {}).get("grasp_descent_speed_m_s", 0.04))
         self._deliver_step: int = 0
         self._deliver_open_at: float = 0.0
@@ -97,6 +98,8 @@ class ManipulatorFSM:
         self._slew_sector_hits: int = 0
         self._last_slew_log_at: float = 0.0
         self._visual_servo_positioned: bool = False
+        self._last_visual_servo_step_at: Optional[float] = None
+        self._last_table_xy: Optional[Tuple[float, float]] = None
 
     def transition(self, new_state: ArmState) -> None:
         logger.info("FSM: %s -> %s", self.state.name, new_state.name)
@@ -109,6 +112,7 @@ class ManipulatorFSM:
             self._last_hand_seen_at = None
             self._last_person_seen_at = None
             self._lookout_pitch_deg = self._lookout_default_pitch
+            self._last_table_xy = None
         elif new_state == ArmState.SLEW_SEARCH:
             self._last_slew_tick = now
             self._slew_base_offset_deg = 0.0
@@ -118,14 +122,18 @@ class ManipulatorFSM:
             self._slew_anchor = None
             self._slew_sector_hits = 0
             self._last_slew_log_at = 0.0
+            self._last_table_xy = None
         elif new_state == ArmState.VISUAL_SERVO:
             self._last_detection_at = now
             self._visual_servo_positioned = False
+            self._last_visual_servo_step_at = None
+            self._last_table_xy = None
         elif new_state == ArmState.LASER_GRASP:
             self._grasp_xyz = None
             self._grasp_target_z = 0.02
             self._last_grasp_tick = now
             self._grasp_lift_at = now
+            self._grasp_close_reached_at = None
         elif new_state == ArmState.DELIVER:
             self._deliver_step = 0
             self._deliver_open_at = now
@@ -179,8 +187,9 @@ class ManipulatorFSM:
         self,
         telemetry: Dict[str, Any],
         detection: ObjectDetection,
+        use_bbox_bottom: bool = True,
     ) -> Optional[Tuple[float, float]]:
-        """Project a detected object's table contact point onto Z=0 using current camera pose."""
+        """Project a detected object's table contact point (or centroid) onto Z=0 using current camera pose."""
         angles = telemetry.get("state", {}).get("angles", {})
         if not isinstance(angles, dict):
             angles = {}
@@ -205,9 +214,9 @@ class ManipulatorFSM:
         tx_scale = 2.0 * math.tan(math.radians(hfov_deg) / 2.0)
         ty_scale = 2.0 * math.tan(math.radians(vfov_deg) / 2.0)
 
-        # Use bottom-center of bounding box (table contact) when available, else centroid
+        # Use bottom-center of bounding box (table contact) when requested and available, else centroid
         px_x = float(detection.cx)
-        px_y = float(detection.bbox[3]) if detection.bbox[3] > 0 else float(detection.cy)
+        px_y = float(detection.bbox[3]) if (use_bbox_bottom and detection.bbox[3] > 0) else float(detection.cy)
         u = (px_x / width - 0.5) * tx_scale
         v = (px_y / height - 0.5) * ty_scale
 
@@ -234,30 +243,69 @@ class ManipulatorFSM:
         elbow_deg: float,
         wrist_pitch_deg: float,
         distance_mm: Optional[float],
+        table_xy: Optional[Tuple[float, float]] = None,
     ) -> Optional[Tuple[float, float, float]]:
-        """Compute object 3D world (x, y, z) from camera pose and laser rangefinder distance."""
+        """Compute object 3D world (x, y, z) from camera pose, laser offset, and rangefinder distance."""
         cx, cy, cz = self.kin.camera_forward_kinematics(
             base_deg, shoulder_deg, elbow_deg, wrist_pitch_deg
         )
         cam_pitch_deg = self.kin.camera_pitch(shoulder_deg, elbow_deg, wrist_pitch_deg)
         b_rad = math.radians(base_deg)
         p_rad = math.radians(cam_pitch_deg)
-        dx = math.cos(p_rad) * math.cos(b_rad)
-        dy = math.cos(p_rad) * math.sin(b_rad)
-        dz = math.sin(p_rad)
+
+        net_cfg = self.config.get("network", {})
+        vis_cfg = self.config.get("vision", {})
+        sens_cfg = self.config.get("sensors", {})
+        width = max(1.0, float(net_cfg.get("video_width", 640)))
+        height = max(1.0, float(net_cfg.get("video_height", 480)))
+        hfov_deg = float(vis_cfg.get("camera_hfov_deg", 54.0))
+        vfov_deg = float(vis_cfg.get("camera_vfov_deg", 41.0))
+        laser_offset = sens_cfg.get("laser_offset_px", [0.0, 0.0])
+        off_x = float(laser_offset[0]) if len(laser_offset) >= 1 else 0.0
+        off_y = float(laser_offset[1]) if len(laser_offset) >= 2 else 0.0
+
+        u = (off_x / width) * 2.0 * math.tan(math.radians(hfov_deg) / 2.0)
+        v = (off_y / height) * 2.0 * math.tan(math.radians(vfov_deg) / 2.0)
+
+        cb, sb = math.cos(b_rad), math.sin(b_rad)
+        ca, sa = math.cos(p_rad), math.sin(p_rad)
+        dx = u * sb + v * (sa * cb) + (ca * cb)
+        dy = u * (-cb) + v * (sa * sb) + (ca * sb)
+        dz = v * (-ca) + sa
+        norm = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if norm > 1e-9:
+            dx /= norm
+            dy /= norm
+            dz /= norm
+
+        ox: Optional[float] = None
+        oy: Optional[float] = None
+        oz: float = 0.02
 
         if distance_mm is not None and 20.0 <= distance_mm <= 1500.0:
             d_m = distance_mm / 1000.0
             ox = cx + d_m * dx
             oy = cy + d_m * dy
             oz = max(0.02, min(0.12, cz + d_m * dz))
-            return (ox, oy, oz)
-
-        if dz < -1e-4 and cz > 0.0:
+        elif dz < -1e-4 and cz > 0.0:
             t = -cz / dz
             if 0.02 <= t <= 2.0:
-                return (cx + t * dx, cy + t * dy, 0.02)
-        return None
+                ox = cx + t * dx
+                oy = cy + t * dy
+                oz = 0.02
+
+        if ox is None or oy is None:
+            return None
+
+        if table_xy is not None:
+            r_table = math.hypot(table_xy[0], table_xy[1])
+            r_laser = math.hypot(ox, oy)
+            if r_laser > r_table and r_laser > 1e-6:
+                scale = r_table / r_laser
+                ox *= scale
+                oy *= scale
+
+        return (ox, oy, oz)
 
     def _solve_grasp_ik(
         self,
@@ -556,15 +604,26 @@ class ManipulatorFSM:
             now = time.monotonic()
             if detection is not None:
                 self._last_detection_at = now
+                proj_xy = self._project_detection_to_table_xy(telemetry, detection, use_bbox_bottom=True)
+                if proj_xy is not None:
+                    self._last_table_xy = proj_xy
                 ex, ey = detection.error_px
-                deadband_px = 12.0
+                deadband_px = 24.0
                 if abs(ex) < deadband_px and abs(ey) < deadband_px:
-                    self.transition(ArmState.LASER_GRASP)
+                    if self._angles_reached(
+                        telemetry,
+                        self._current_joints,
+                        ("base", "shoulder", "elbow", "wrist_pitch"),
+                        tol_deg=2.0,
+                    ):
+                        self.transition(ArmState.LASER_GRASP)
                     return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
                 positioned_via_ik = False
                 if not self._visual_servo_positioned:
-                    table_xy = self._project_detection_to_table_xy(telemetry, detection)
+                    table_xy = self._project_detection_to_table_xy(
+                        telemetry, detection, use_bbox_bottom=False
+                    )
                     if table_xy is not None:
                         tx, ty = table_xy
                         r_obj = math.hypot(tx, ty)
@@ -604,26 +663,45 @@ class ManipulatorFSM:
                             positioned_via_ik = True
                             break
 
-                if not positioned_via_ik and self._angles_reached(
-                    telemetry,
-                    self._current_joints,
-                    ("base", "shoulder", "elbow", "wrist_pitch"),
-                    tol_deg=4.0,
+                p_step_ready = (
+                    self._last_visual_servo_step_at is None
+                    or (now - self._last_visual_servo_step_at) >= 0.2
+                )
+                if (
+                    not positioned_via_ik
+                    and p_step_ready
+                    and self._angles_reached(
+                        telemetry,
+                        self._current_joints,
+                        ("base", "shoulder", "elbow", "wrist_pitch"),
+                        tol_deg=1.0,
+                    )
                 ):
                     angles = telemetry.get("state", {}).get("angles", {})
                     actual_base = float(angles.get("base", self._current_joints.get("base", 0.0)))
                     actual_pitch = float(angles.get("wrist_pitch", self._current_joints.get("wrist_pitch", 58.19)))
 
+                    stepped = False
                     if abs(ex) >= deadband_px:
-                        new_base = actual_base - ex * 0.03
+                        delta_base = max(-2.5, min(2.5, -ex * 0.03))
+                        new_base = actual_base + delta_base
                         self._current_joints["base"] = max(self._min_base_deg, min(self._max_base_deg, new_base))
+                        stepped = True
 
                     if abs(ey) >= deadband_px:
                         wrist_cfg = self.config.get("servos", {}).get("wrist_pitch", {})
                         wp_min = float(wrist_cfg.get("angle_min", 0.0))
                         wp_max = float(wrist_cfg.get("angle_max", 90.0))
-                        new_pitch = actual_pitch + ey * 0.03
-                        self._current_joints["wrist_pitch"] = max(wp_min, min(wp_max, new_pitch))
+                        delta_pitch = max(-2.5, min(2.5, ey * 0.03))
+                        new_pitch = actual_pitch + delta_pitch
+                        clamped_pitch = max(wp_min, min(wp_max, new_pitch))
+                        self._current_joints["wrist_pitch"] = clamped_pitch
+                        if new_pitch <= wp_min or new_pitch >= wp_max:
+                            self._visual_servo_positioned = False
+                        stepped = True
+
+                    if stepped:
+                        self._last_visual_servo_step_at = now
             elif (now - self._last_detection_at) > 2.5:
                 logger.warning("VISUAL_SERVO lost target for >2.5s; returning to LOOKOUT.")
                 self.target_table_xyz = None
@@ -665,7 +743,14 @@ class ManipulatorFSM:
                     self._grasp_pitch_deg = 90.0 - s - e - w
                     self._grasp_target_z = 0.02
 
-                    target_xyz = self._compute_grasp_target_xyz(b, s, e, w, distance_mm)
+                    table_xy = (
+                        self._project_detection_to_table_xy(telemetry, detection, use_bbox_bottom=True)
+                        if detection is not None
+                        else self._last_table_xy
+                    )
+                    target_xyz = self._compute_grasp_target_xyz(
+                        b, s, e, w, distance_mm, table_xy=table_xy
+                    )
                     if (
                         target_xyz is not None
                         and self._solve_grasp_ik(target_xyz[0], target_xyz[1], fz, self._grasp_pitch_deg) is not None
@@ -695,6 +780,7 @@ class ManipulatorFSM:
                     if angles_ok and (close_by_laser or at_target_z):
                         self._grasp_step = 1
                         self._state_entered_at = now
+                        self._grasp_close_reached_at = None
                         return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
                 dt = min(0.2, max(0.0, now - self._last_grasp_tick))
@@ -718,7 +804,19 @@ class ManipulatorFSM:
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}
             elif self._grasp_step == 1:
                 self._current_joints["gripper"] = self._gripper_close_deg
-                if (now - self._state_entered_at) > 0.8:
+                gripper_closed = self._angles_reached(
+                    telemetry, self._current_joints, ("gripper",), tol_deg=3.0
+                )
+                if gripper_closed:
+                    if self._grasp_close_reached_at is None:
+                        self._grasp_close_reached_at = now
+                else:
+                    self._grasp_close_reached_at = None
+                held_after_close = (
+                    self._grasp_close_reached_at is not None
+                    and (now - self._grasp_close_reached_at) >= 0.25
+                )
+                if held_after_close or (now - self._state_entered_at) > 2.0:
                     self._grasp_step = 2
                     self._grasp_lift_at = now
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}

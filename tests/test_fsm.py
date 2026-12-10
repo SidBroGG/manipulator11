@@ -109,8 +109,18 @@ class TestFSMAndVision(unittest.TestCase):
         self.assertEqual(self.fsm.state, ArmState.LASER_GRASP)
         self.assertEqual(self.fsm._grasp_step, 1)
 
+        # Must not advance to lift before gripper reaches close_angle_deg + 0.25s hold (or 2.0s timeout)
         self.fsm._state_entered_at -= 1.0
-        self.fsm.step({"distance_mm": 50.0}, None, None)
+        self.fsm.step({"distance_mm": 50.0, "state": {"angles": {"gripper": 20.0}}}, None, None)
+        self.assertEqual(self.fsm._grasp_step, 1)
+
+        # Gripper reaches close_angle_deg -> starts 0.25s hold, then advances on next tick after 0.25s
+        close_deg = float(self.cfg["servos"]["gripper"]["close_angle_deg"])
+        self.assertEqual(close_deg, 80.0)
+        self.fsm.step({"distance_mm": 50.0, "state": {"angles": {"gripper": close_deg}}}, None, None)
+        self.assertEqual(self.fsm._grasp_step, 1)
+        self.fsm._grasp_close_reached_at -= 0.3
+        self.fsm.step({"distance_mm": 50.0, "state": {"angles": {"gripper": close_deg}}}, None, None)
         self.assertEqual(self.fsm._grasp_step, 2)
 
         # Must wait for shoulder lift telemetry before transitioning to DELIVER
@@ -343,9 +353,67 @@ class TestFSMAndVision(unittest.TestCase):
             or cmd["joints"]["elbow"] != slew_joints["elbow"]
         )
 
-        # Very close detection whose bbox bottom is outside table reach must NOT be dropped
+        # Very close detection whose bbox bottom is outside table reach must NOT be dropped,
+        # but transition to LASER_GRASP must wait until actuators reach cmd["joints"] (tol_deg=2.0).
         close_det = ObjectDetection(cx=325.0, cy=10.0, bbox=(280, 0, 370, 20), error_px=(5.0, -5.0))
         self.fsm.step(telemetry, None, close_det)
+        self.assertEqual(self.fsm.state, ArmState.VISUAL_SERVO)
+
+        settled_telemetry = {"distance_mm": 200.0, "state": {"angles": dict(cmd["joints"])}}
+        self.fsm.step(settled_telemetry, None, close_det)
+        self.assertEqual(self.fsm.state, ArmState.LASER_GRASP)
+
+    def test_laser_grasp_clamps_wide_beam_to_table_projection_and_uses_laser_offset(self) -> None:
+        ik_cam = self.kin.inverse_kinematics_camera(0.22, 0.0, 0.22, cam_pitch_deg=-75.0)
+        j = ik_cam.to_dict()
+        # Laser offset [0, 12] tilts ray slightly downward (closer to base) than [0, 0]
+        pt_with_offset = self.fsm._compute_grasp_target_xyz(
+            j["base"], j["shoulder"], j["elbow"], j["wrist_pitch"], 228.0
+        )
+        self.assertIsNotNone(pt_with_offset)
+        # If table projection of object is closer to base (r=0.23m) than wide-beam laser hit (e.g. 400mm),
+        # _compute_grasp_target_xyz must clamp radial distance to r_table=0.23m.
+        clamped_pt = self.fsm._compute_grasp_target_xyz(
+            j["base"], j["shoulder"], j["elbow"], j["wrist_pitch"], 400.0, table_xy=(0.23, 0.0)
+        )
+        self.assertIsNotNone(clamped_pt)
+        self.assertAlmostEqual(math.hypot(clamped_pt[0], clamped_pt[1]), 0.23, places=4)
+
+    def test_visual_servo_p_control_pause_step_clamp_and_wrist_limit_reset(self) -> None:
+        self.fsm.transition(ArmState.VISUAL_SERVO)
+        slew_joints = self.fsm._solve_slew_pose(0.0)
+        self.assertIsNotNone(slew_joints)
+        det = ObjectDetection(cx=320.0, cy=240.0, bbox=(300, 220, 340, 260), error_px=(200.0, 200.0))
+
+        # First tick runs initial IK using (cx, cy)
+        cmd_ik = self.fsm.step({"distance_mm": 200.0, "state": {"angles": slew_joints}}, None, det)
+        self.assertTrue(self.fsm._visual_servo_positioned)
+
+        # Within 1.0 deg -> P-control steps, clamped to +-2.5 deg
+        reached = dict(cmd_ik["joints"])
+        cmd_p1 = self.fsm.step({"distance_mm": 200.0, "state": {"angles": reached}}, None, det)
+        self.assertAlmostEqual(cmd_p1["joints"]["base"] - reached["base"], -2.5, places=4)
+        self.assertAlmostEqual(cmd_p1["joints"]["wrist_pitch"] - reached["wrist_pitch"], 2.5, places=4)
+
+        # Immediately on next tick (< 0.2s pause), P-control must wait for fresh frame
+        reached_p1 = dict(cmd_p1["joints"])
+        cmd_wait = self.fsm.step({"distance_mm": 200.0, "state": {"angles": reached_p1}}, None, det)
+        self.assertEqual(cmd_wait["joints"]["base"], reached_p1["base"])
+        self.assertEqual(cmd_wait["joints"]["wrist_pitch"], reached_p1["wrist_pitch"])
+
+        # After 0.2s pause, if wrist_pitch hits angle_max, _visual_servo_positioned resets to False
+        wp_max = float(self.cfg["servos"]["wrist_pitch"]["angle_max"])
+        at_limit = dict(reached_p1)
+        at_limit["wrist_pitch"] = wp_max
+        self.fsm._current_joints["wrist_pitch"] = wp_max
+        self.fsm._last_visual_servo_step_at -= 0.25
+        cmd_limit = self.fsm.step({"distance_mm": 200.0, "state": {"angles": at_limit}}, None, det)
+        self.assertEqual(cmd_limit["joints"]["wrist_pitch"], wp_max)
+        self.assertFalse(self.fsm._visual_servo_positioned)
+
+        # Deadband 24px: error_px=(18, -18) transitions to LASER_GRASP when settled
+        det_ok = ObjectDetection(cx=338.0, cy=222.0, bbox=(318, 202, 358, 242), error_px=(18.0, -18.0))
+        self.fsm.step({"distance_mm": 200.0, "state": {"angles": dict(cmd_limit["joints"])}}, None, det_ok)
         self.assertEqual(self.fsm.state, ArmState.LASER_GRASP)
 
     def test_visual_servo_waits_for_angle_arrival_before_p_control(self) -> None:
