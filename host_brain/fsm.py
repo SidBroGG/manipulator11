@@ -100,6 +100,8 @@ class ManipulatorFSM:
         self._visual_servo_positioned: bool = False
         self._last_visual_servo_step_at: Optional[float] = None
         self._last_table_xy: Optional[Tuple[float, float]] = None
+        self._last_visual_servo_error_px: Optional[Tuple[float, float]] = None
+        self._visual_servo_retreated: bool = False
 
     def transition(self, new_state: ArmState) -> None:
         logger.info("FSM: %s -> %s", self.state.name, new_state.name)
@@ -128,6 +130,8 @@ class ManipulatorFSM:
             self._visual_servo_positioned = False
             self._last_visual_servo_step_at = None
             self._last_table_xy = None
+            self._last_visual_servo_error_px = None
+            self._visual_servo_retreated = False
         elif new_state == ArmState.LASER_GRASP:
             self._grasp_xyz = None
             self._grasp_target_z = 0.02
@@ -491,6 +495,12 @@ class ManipulatorFSM:
         if self.state == ArmState.SLEW_SEARCH:
             now = time.monotonic()
             tx, ty, _ = self.target_table_xyz or (self._slew_cam_r_m, 0.0, 0.0)
+            reachable_detection = (
+                detection
+                if (self._slew_arrived and detection is not None and self.is_detection_reachable(telemetry, detection))
+                else None
+            )
+
             if self._slew_anchor is None:
                 try:
                     ax, ay, joints = self._resolve_slew_anchor(tx, ty)
@@ -530,6 +540,10 @@ class ManipulatorFSM:
                     self._slew_arrived_at = now
                     self._last_slew_tick = now
                     logger.info("SLEW_SEARCH reached start angle %.1fdeg; starting sector scan.", self._slew_center_base_deg)
+            elif reachable_detection is not None:
+                angles = telemetry.get("state", {}).get("angles", {})
+                if isinstance(angles, dict) and "base" in angles:
+                    self._current_joints["base"] = float(angles["base"])
             else:
                 dt = min(0.2, max(0.0, now - self._last_slew_tick))
                 self._last_slew_tick = now
@@ -560,12 +574,6 @@ class ManipulatorFSM:
                         self._slew_dir = -self._slew_dir
 
             self._current_joints["gripper"] = float(self.poses["LOOKOUT"]["gripper"])
-
-            reachable_detection = (
-                detection
-                if (self._slew_arrived and detection is not None and self.is_detection_reachable(telemetry, detection))
-                else None
-            )
 
             elapsed = now - self._state_entered_at
             if (now - self._last_slew_log_at) >= 0.4:
@@ -604,10 +612,12 @@ class ManipulatorFSM:
             now = time.monotonic()
             if detection is not None:
                 self._last_detection_at = now
+                self._visual_servo_retreated = False
                 proj_xy = self._project_detection_to_table_xy(telemetry, detection, use_bbox_bottom=True)
                 if proj_xy is not None:
                     self._last_table_xy = proj_xy
                 ex, ey = detection.error_px
+                self._last_visual_servo_error_px = (float(ex), float(ey))
                 deadband_px = 24.0
                 if abs(ex) < deadband_px and abs(ey) < deadband_px:
                     if self._angles_reached(
@@ -622,18 +632,21 @@ class ManipulatorFSM:
                 positioned_via_ik = False
                 if not self._visual_servo_positioned:
                     table_xy = self._project_detection_to_table_xy(
-                        telemetry, detection, use_bbox_bottom=False
+                        telemetry, detection, use_bbox_bottom=True
                     )
                     if table_xy is not None:
                         tx, ty = table_xy
                         r_obj = math.hypot(tx, ty)
                         phi = math.atan2(ty, tx)
                         for z_cam, cam_pitch in (
-                            (0.22, -75.0),
-                            (0.24, -75.0),
-                            (0.22, -80.0),
-                            (0.24, -70.0),
-                            (0.24, -65.0),
+                            (0.26, -70.0),
+                            (0.28, -70.0),
+                            (0.26, -65.0),
+                            (0.28, -65.0),
+                            (0.30, -65.0),
+                            (0.26, -60.0),
+                            (0.28, -60.0),
+                            (0.30, -60.0),
                         ):
                             r_cam = r_obj - z_cam / math.tan(math.radians(abs(cam_pitch)))
                             if r_cam <= 0.08:
@@ -702,13 +715,74 @@ class ManipulatorFSM:
 
                     if stepped:
                         self._last_visual_servo_step_at = now
-            elif (now - self._last_detection_at) > 2.5:
-                logger.warning("VISUAL_SERVO lost target for >2.5s; returning to LOOKOUT.")
-                self.target_table_xyz = None
-                self.target_ray_dir = None
-                self.deliver_palm_xyz = None
-                self.transition(ArmState.LOOKOUT)
-                return {"cmd": "move_pose", "pose": "LOOKOUT"}
+            else:
+                lost_for = now - self._last_detection_at
+                if lost_for > 2.5:
+                    logger.warning("VISUAL_SERVO lost target for >2.5s; returning to LOOKOUT.")
+                    self.target_table_xyz = None
+                    self.target_ray_dir = None
+                    self.deliver_palm_xyz = None
+                    self.transition(ArmState.LOOKOUT)
+                    return {"cmd": "move_pose", "pose": "LOOKOUT"}
+                if lost_for > 0.8:
+                    close_to_center = (
+                        self._last_visual_servo_error_px is not None
+                        and math.hypot(
+                            self._last_visual_servo_error_px[0],
+                            self._last_visual_servo_error_px[1],
+                        )
+                        < 60.0
+                    )
+                    distance_valid = distance_mm is not None and 20.0 <= distance_mm <= 1500.0
+                    if close_to_center and self._last_table_xy is not None and distance_valid:
+                        logger.info(
+                            "VISUAL_SERVO target lost >0.8s near center (err=%s, dist=%.1fmm); "
+                            "transitioning to LASER_GRASP.",
+                            self._last_visual_servo_error_px,
+                            distance_mm,
+                        )
+                        self.transition(ArmState.LASER_GRASP)
+                        return {"cmd": "set_joints", "joints": dict(self._current_joints)}
+                    if not self._visual_servo_retreated:
+                        angles = telemetry.get("state", {}).get("angles", {})
+                        if not isinstance(angles, dict):
+                            angles = {}
+                        b = float(angles.get("base", self._current_joints.get("base", 0.0)))
+                        s = float(angles.get("shoulder", self._current_joints.get("shoulder", 45.0)))
+                        e = float(angles.get("elbow", self._current_joints.get("elbow", 45.0)))
+                        w = float(angles.get("wrist_pitch", self._current_joints.get("wrist_pitch", 45.0)))
+                        cam_x, cam_y, cam_z = self.kin.camera_forward_kinematics(b, s, e, w)
+                        cam_pitch = self.kin.camera_pitch(s, e, w)
+                        retreat_ik = None
+                        for dz in (0.05, 0.06, 0.04):
+                            for pitch_try in (cam_pitch, -65.0, -60.0):
+                                try:
+                                    ik = self.kin.inverse_kinematics_camera(
+                                        cam_x, cam_y, cam_z + dz, cam_pitch_deg=pitch_try
+                                    )
+                                except ValueError:
+                                    continue
+                                _, _, z_grip = self.kin.forward_kinematics(
+                                    ik.base, ik.shoulder, ik.elbow, ik.wrist_pitch
+                                )
+                                if z_grip >= 0.08:
+                                    retreat_ik = ik
+                                    break
+                            if retreat_ik is not None:
+                                break
+                        if retreat_ik is not None:
+                            gripper_val = float(
+                                self._current_joints.get("gripper", self.poses["LOOKOUT"]["gripper"])
+                            )
+                            self._current_joints = retreat_ik.to_dict()
+                            self._current_joints["gripper"] = gripper_val
+                            self._visual_servo_positioned = False
+                            logger.info(
+                                "VISUAL_SERVO lost target >0.8s; retreating camera z_cam=%.3fm -> %.3fm.",
+                                cam_z,
+                                cam_z + dz,
+                            )
+                        self._visual_servo_retreated = True
             return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
         if self.state == ArmState.LASER_GRASP:

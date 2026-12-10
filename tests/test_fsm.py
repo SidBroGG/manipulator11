@@ -383,9 +383,9 @@ class TestFSMAndVision(unittest.TestCase):
         self.fsm.transition(ArmState.VISUAL_SERVO)
         slew_joints = self.fsm._solve_slew_pose(0.0)
         self.assertIsNotNone(slew_joints)
-        det = ObjectDetection(cx=320.0, cy=240.0, bbox=(300, 220, 340, 260), error_px=(200.0, 200.0))
+        det = ObjectDetection(cx=320.0, cy=180.0, bbox=(300, 160, 340, 200), error_px=(200.0, 200.0))
 
-        # First tick runs initial IK using (cx, cy)
+        # First tick runs initial IK using bbox bottom (z_cam 0.26..0.30, pitch -60..-70)
         cmd_ik = self.fsm.step({"distance_mm": 200.0, "state": {"angles": slew_joints}}, None, det)
         self.assertTrue(self.fsm._visual_servo_positioned)
 
@@ -422,13 +422,19 @@ class TestFSMAndVision(unittest.TestCase):
         self.assertIsNotNone(slew_joints)
         telemetry_slew = {"distance_mm": 200.0, "state": {"angles": slew_joints}}
 
-        det_far = ObjectDetection(cx=320.0, cy=320.0, bbox=(300, 290, 340, 350), error_px=(60.0, 80.0))
+        det_far = ObjectDetection(cx=320.0, cy=180.0, bbox=(300, 160, 340, 200), error_px=(60.0, 80.0))
         cmd_ik = self.fsm.step(telemetry_slew, None, det_far)
         self.assertTrue(self.fsm._visual_servo_positioned)
         cam_pitch = self.kin.camera_pitch(
             cmd_ik["joints"]["shoulder"], cmd_ik["joints"]["elbow"], cmd_ik["joints"]["wrist_pitch"]
         )
-        self.assertLessEqual(cam_pitch, -65.0)
+        self.assertLessEqual(cam_pitch, -60.0)
+        self.assertGreaterEqual(cam_pitch, -70.0)
+        _, _, z_cam = self.kin.camera_forward_kinematics(
+            cmd_ik["joints"]["base"], cmd_ik["joints"]["shoulder"], cmd_ik["joints"]["elbow"], cmd_ik["joints"]["wrist_pitch"]
+        )
+        self.assertGreaterEqual(z_cam, 0.259)
+        self.assertLessEqual(z_cam, 0.301)
         _, _, z_grip = self.kin.forward_kinematics(
             cmd_ik["joints"]["base"], cmd_ik["joints"]["shoulder"], cmd_ik["joints"]["elbow"], cmd_ik["joints"]["wrist_pitch"]
         )
@@ -655,6 +661,110 @@ class TestFSMAndVision(unittest.TestCase):
         # Strong +dx_cam should allow turning more than the old 15 deg limit
         self.assertLess(res.target_base_deg, 35.0)
         self.assertGreaterEqual(res.target_base_deg, float(cfg["stepper"]["min_angle_deg"]))
+
+    def test_slew_search_stops_scan_and_fixes_base_on_reachable_detection(self) -> None:
+        gesture = PointingGestureResult(
+            table_target_xyz=(0.30, 0.0, 0.0),
+            palm_deliver_xyz=(0.24, -0.08, 0.18),
+            confidence=0.95,
+            ray_dir_xyz=(0.7, 0.0, -0.7),
+        )
+        self.fsm.step({"distance_mm": 200.0}, gesture, None, hand_detected=True)
+        cmd0 = self.fsm.step({"distance_mm": 200.0, "state": {"angles": {"base": 0.0}}}, None, None)
+        # Arrive at start angle
+        self.fsm.step({"distance_mm": 200.0, "state": {"angles": cmd0["joints"]}}, None, None)
+        self.assertTrue(self.fsm._slew_arrived)
+
+        # Advance scan slightly so base_offset != 0
+        self.fsm._last_slew_tick -= 0.15
+        self.fsm.step({"distance_mm": 200.0, "state": {"angles": cmd0["joints"]}}, None, None)
+        offset_before = self.fsm._slew_base_offset_deg
+        self.assertGreater(offset_before, 0.0)
+
+        # Now reachable detection arrives with actual telemetry base = 1.75 deg
+        actual_angles = dict(cmd0["joints"])
+        actual_angles["base"] = 1.75
+        det = ObjectDetection(cx=320.0, cy=320.0, bbox=(300, 300, 340, 340), error_px=(10.0, 10.0))
+        self.fsm._last_slew_tick -= 0.15
+        self.fsm._slew_arrived_at -= 0.6
+        cmd_trans = self.fsm.step({"distance_mm": 200.0, "state": {"angles": actual_angles}}, None, det)
+        self.assertEqual(self.fsm.state, ArmState.VISUAL_SERVO)
+        self.assertAlmostEqual(self.fsm._slew_base_offset_deg, offset_before, places=6)
+        self.assertAlmostEqual(cmd_trans["joints"]["base"], 1.75, places=6)
+        self.assertAlmostEqual(self.fsm._current_joints["base"], 1.75, places=6)
+
+    def test_visual_servo_recovers_to_laser_grasp_when_lost_near_center(self) -> None:
+        self.fsm.transition(ArmState.VISUAL_SERVO)
+        slew_joints = self.fsm._solve_slew_pose(0.0)
+        self.assertIsNotNone(slew_joints)
+        telemetry = {"distance_mm": 240.0, "state": {"angles": slew_joints}}
+
+        # Last seen near center (< 60 px) so _last_table_xy and _last_visual_servo_error_px are saved
+        det = ObjectDetection(cx=350.0, cy=255.0, bbox=(330, 235, 370, 275), error_px=(30.0, 15.0))
+        self.fsm.step(telemetry, None, det)
+        self.assertIsNotNone(self.fsm._last_table_xy)
+
+        # Target lost for > 0.8 s (but < 2.5 s) with valid distance_mm -> transition to LASER_GRASP
+        self.fsm._last_detection_at -= 0.9
+        self.fsm.step(telemetry, None, None)
+        self.assertEqual(self.fsm.state, ArmState.LASER_GRASP)
+
+    def test_visual_servo_retreats_upward_when_lost_off_center(self) -> None:
+        self.fsm.transition(ArmState.VISUAL_SERVO)
+        slew_joints = self.fsm._solve_slew_pose(0.0)
+        self.assertIsNotNone(slew_joints)
+        # Position camera at z=0.22m, pitch=-70deg so +0.05m retreat (z=0.27m) is reachable
+        low_ik = self.kin.inverse_kinematics_camera(0.25, 0.0, 0.22, cam_pitch_deg=-70.0)
+        low_joints = low_ik.to_dict()
+        low_joints["gripper"] = self.cfg["poses"]["LOOKOUT"]["gripper"]
+        self.fsm._current_joints = dict(low_joints)
+        self.fsm._visual_servo_positioned = True
+        telemetry = {"distance_mm": 240.0, "state": {"angles": low_joints}}
+
+        det_off = ObjectDetection(cx=450.0, cy=180.0, bbox=(430, 160, 470, 200), error_px=(130.0, -60.0))
+        self.fsm.step(telemetry, None, det_off)
+
+        # Lost for > 0.8 s (but < 2.5 s) off-center -> retreat camera upward by +0.04..0.06m
+        self.fsm._last_detection_at -= 0.9
+        cmd_retreat = self.fsm.step(telemetry, None, None)
+        self.assertEqual(self.fsm.state, ArmState.VISUAL_SERVO)
+        self.assertTrue(self.fsm._visual_servo_retreated)
+        _, _, z_before = self.kin.camera_forward_kinematics(
+            low_joints["base"], low_joints["shoulder"], low_joints["elbow"], low_joints["wrist_pitch"]
+        )
+        _, _, z_after = self.kin.camera_forward_kinematics(
+            cmd_retreat["joints"]["base"],
+            cmd_retreat["joints"]["shoulder"],
+            cmd_retreat["joints"]["elbow"],
+            cmd_retreat["joints"]["wrist_pitch"],
+        )
+        self.assertGreaterEqual(z_after - z_before, 0.039)
+        self.assertLessEqual(z_after - z_before, 0.061)
+
+    def test_detect_target_in_roi_fallback_tracks_when_yolo_empty(self) -> None:
+        vision = VisionPipeline(self.cfg, mock=True)
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        # Draw a distinct textured colored object inside ROI around last_bbox=(280, 200, 340, 260)
+        frame[210:260, 295:345] = (0, 200, 255)
+        frame[222:248, 307:333] = (20, 60, 200)
+        template = frame[210:260, 295:345].copy()
+
+        # Contour fallback (no template)
+        det_contour = vision.detect_target_in_roi(frame, (280, 200, 340, 260))
+        self.assertIsNotNone(det_contour)
+        self.assertEqual(det_contour.label, "cv_roi")
+        self.assertAlmostEqual(det_contour.cx, 320.0, delta=5.0)
+        self.assertAlmostEqual(det_contour.cy, 235.0, delta=5.0)
+
+        # Template matching fallback when object shifts slightly inside ROI
+        shifted_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        shifted_frame[215:265, 310:360] = (0, 200, 255)
+        shifted_frame[227:253, 322:348] = (20, 60, 200)
+        det_tmpl = vision.detect_target_in_roi(shifted_frame, (295, 210, 345, 260), template_bgr=template)
+        self.assertIsNotNone(det_tmpl)
+        self.assertEqual(det_tmpl.label, "cv_roi")
+        self.assertAlmostEqual(det_tmpl.cx, 335.0, delta=5.0)
+        self.assertAlmostEqual(det_tmpl.cy, 240.0, delta=5.0)
 
 
 if __name__ == "__main__":

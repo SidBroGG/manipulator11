@@ -6,7 +6,7 @@ import argparse
 import logging
 import math
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -46,6 +46,8 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
     mock_triggered = False
     telemetry: Optional[Dict[str, Any]] = None
     lookout_frame_idx = 0
+    last_servo_bbox: Optional[Tuple[int, int, int, int]] = None
+    last_servo_template: Optional[np.ndarray] = None
     no_frame_interval_s = max(0.02, 1.0 / max(1.0, float(net.get("video_fps", 20))))
     last_no_frame_req_at = 0.0
     try:
@@ -103,6 +105,16 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                             candidates,
                             key=lambda d: math.hypot(d.error_px[0], d.error_px[1]),
                         )
+                        last_servo_bbox = detection.bbox
+                        x1, y1, x2, y2 = detection.bbox
+                        if x2 > x1 and y2 > y1:
+                            last_servo_template = frame[max(0, y1):y2, max(0, x1):x2].copy()
+                    elif last_servo_bbox is not None:
+                        detection = vision.detect_target_in_roi(
+                            frame, last_servo_bbox, template_bgr=last_servo_template
+                        )
+                        if detection is not None:
+                            last_servo_bbox = detection.bbox
 
             if mock and not mock_triggered and fsm.state == ArmState.LOOKOUT:
                 gesture = PointingGestureResult(
@@ -131,6 +143,9 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                 hand_detected=hand_detected,
                 person_detection=person_detection,
             )
+            if fsm.state != ArmState.VISUAL_SERVO:
+                last_servo_bbox = None
+                last_servo_template = None
             resp = req_client.request(cmd)
             if resp is None:
                 telemetry = None

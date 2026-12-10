@@ -512,6 +512,98 @@ class VisionPipeline:
         detections = self.detect_target_objects(bgr_frame)
         return detections[0] if detections else None
 
+    def detect_target_in_roi(
+        self,
+        bgr_frame: np.ndarray,
+        last_bbox: Tuple[int, int, int, int],
+        template_bgr: Optional[np.ndarray] = None,
+    ) -> Optional[ObjectDetection]:
+        """Local OpenCV fallback in ROI around last_bbox when YOLO returns empty at close range."""
+        if cv2 is None or bgr_frame is None or bgr_frame.size == 0:
+            return None
+
+        frame_h, frame_w = bgr_frame.shape[:2]
+        lx1, ly1, lx2, ly2 = [int(v) for v in last_bbox]
+        bw = max(1, lx2 - lx1)
+        bh = max(1, ly2 - ly1)
+        margin = max(40, int(0.5 * max(bw, bh)))
+        rx1 = max(0, lx1 - margin)
+        ry1 = max(0, ly1 - margin)
+        rx2 = min(frame_w, lx2 + margin)
+        ry2 = min(frame_h, ly2 + margin)
+        if rx2 - rx1 < 8 or ry2 - ry1 < 8:
+            return None
+
+        roi = bgr_frame[ry1:ry2, rx1:rx2]
+        roi_h, roi_w = roi.shape[:2]
+        target_x = frame_w / 2.0 + float(self.laser_offset_px[0])
+        target_y = frame_h / 2.0 + float(self.laser_offset_px[1])
+
+        if (
+            template_bgr is not None
+            and template_bgr.size > 0
+            and template_bgr.shape[0] >= 8
+            and template_bgr.shape[1] >= 8
+            and template_bgr.shape[0] <= roi_h
+            and template_bgr.shape[1] <= roi_w
+        ):
+            roi_gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            tmpl_gray = cv2.cvtColor(template_bgr, cv2.COLOR_BGR2GRAY)
+            if float(tmpl_gray.std()) > 5.0:
+                res = cv2.matchTemplate(roi_gray, tmpl_gray, cv2.TM_CCOEFF_NORMED)
+                _, max_val, _, max_loc = cv2.minMaxLoc(res)
+                if max_val >= 0.50:
+                    tw, th = template_bgr.shape[1], template_bgr.shape[0]
+                    bx1 = rx1 + int(max_loc[0])
+                    by1 = ry1 + int(max_loc[1])
+                    bx2 = bx1 + tw
+                    by2 = by1 + th
+                    cx, cy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+                    return ObjectDetection(
+                        cx=cx,
+                        cy=cy,
+                        bbox=(bx1, by1, bx2, by2),
+                        error_px=(cx - target_x, cy - target_y),
+                        label="cv_roi",
+                    )
+
+        # Contour fallback inside ROI: try saturated HSV first, then Canny edges
+        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        mask_hsv = cv2.inRange(hsv_roi, np.array([0, 50, 40]), np.array([180, 255, 255]))
+        gray_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(cv2.GaussianBlur(gray_roi, (5, 5), 0), 40, 120)
+        mask_edges = cv2.dilate(edges, np.ones((3, 3), dtype=np.uint8), iterations=1)
+
+        last_cx = (lx1 + lx2) / 2.0
+        last_cy = (ly1 + ly2) / 2.0
+        for mask in (mask_hsv, mask_edges):
+            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            best_det: Optional[ObjectDetection] = None
+            best_dist = float("inf")
+            for contour in contours:
+                if cv2.contourArea(contour) < 150:
+                    continue
+                x, y, w, h = cv2.boundingRect(contour)
+                if w >= int(roi_w * 0.95) and h >= int(roi_h * 0.95):
+                    continue
+                bx1, by1 = rx1 + x, ry1 + y
+                bx2, by2 = bx1 + w, by1 + h
+                cx, cy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+                dist = math.hypot(cx - last_cx, cy - last_cy)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_det = ObjectDetection(
+                        cx=cx,
+                        cy=cy,
+                        bbox=(bx1, by1, bx2, by2),
+                        error_px=(cx - target_x, cy - target_y),
+                        label="cv_roi",
+                    )
+            if best_det is not None:
+                return best_det
+
+        return None
+
     def detect_person(self, bgr_frame: np.ndarray) -> Optional[ObjectDetection]:
         """Detect the most prominent person in the frame and return pixel error to frame center."""
         frame_h, frame_w = bgr_frame.shape[:2]
