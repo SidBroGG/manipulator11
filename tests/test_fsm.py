@@ -171,18 +171,27 @@ class TestFSMAndVision(unittest.TestCase):
         cmd1 = self.fsm.step(telemetry, None, None)
         self.assertEqual(self.fsm._grasp_step, 0)
         self.assertIsNotNone(self.fsm._grasp_xyz)
-        # Target XY must be shifted further out than uncompensated gripper tip fx_tip
-        self.assertGreater(self.fsm._grasp_xyz[0], fx_tip + 0.05)
+        self.assertIsNotNone(self.fsm._grasp_target_xyz)
+        # Diagonal descent starts at current gripper tip (fx_tip) and targets shifted XY (> fx_tip + 0.05)
+        self.assertAlmostEqual(self.fsm._grasp_xyz[0], fx_tip, places=4)
+        self.assertGreater(self.fsm._grasp_target_xyz[0], fx_tip + 0.05)
         # Must NOT close prematurely in mid-air before descending to target Z
         self.assertEqual(cmd1["joints"]["gripper"], float(self.cfg["poses"]["LOOKOUT"]["gripper"]))
 
-        # Simulate reaching aligned XY and descending to target Z
-        for _ in range(25):
+        # Simulate reaching aligned XY and descending diagonally to target Z
+        mid_x = None
+        for idx in range(25):
             self.fsm._last_grasp_tick -= 0.1
             cmd = self.fsm.step({"distance_mm": dist_mm, "state": {"angles": self.fsm._current_joints}}, None, None)
+            if idx == 3:
+                mid_x = self.fsm._grasp_xyz[0]
             if self.fsm._grasp_step == 1:
                 break
+        self.assertIsNotNone(mid_x)
+        self.assertGreater(mid_x, fx_tip)
+        self.assertLess(mid_x, self.fsm._grasp_target_xyz[0])
         self.assertEqual(self.fsm._grasp_step, 1)
+        self.assertGreater(self.fsm._grasp_xyz[0], fx_tip + 0.05)
         self.assertLessEqual(self.fsm._grasp_xyz[2], 0.036)
         cmd_close = self.fsm.step({"distance_mm": dist_mm, "state": {"angles": self.fsm._current_joints}}, None, None)
         self.assertEqual(cmd_close["joints"]["gripper"], float(self.cfg["servos"]["gripper"]["close_angle_deg"]))
@@ -371,13 +380,92 @@ class TestFSMAndVision(unittest.TestCase):
             j["base"], j["shoulder"], j["elbow"], j["wrist_pitch"], 228.0
         )
         self.assertIsNotNone(pt_with_offset)
-        # If table projection of object is closer to base (r=0.23m) than wide-beam laser hit (e.g. 400mm),
-        # _compute_grasp_target_xyz must clamp radial distance to r_table=0.23m.
+        # Small difference (r_laser - r_table <= 0.06m) must NOT be clamped inward
+        r_laser_raw = math.hypot(pt_with_offset[0], pt_with_offset[1])
+        unclamped_pt = self.fsm._compute_grasp_target_xyz(
+            j["base"],
+            j["shoulder"],
+            j["elbow"],
+            j["wrist_pitch"],
+            228.0,
+            table_xy=(r_laser_raw - 0.03, 0.0),
+        )
+        self.assertIsNotNone(unclamped_pt)
+        self.assertAlmostEqual(math.hypot(unclamped_pt[0], unclamped_pt[1]), r_laser_raw, places=4)
+        # Obvious rangefinder outlier (r_laser > r_table + 0.06m) must still clamp to r_table
         clamped_pt = self.fsm._compute_grasp_target_xyz(
             j["base"], j["shoulder"], j["elbow"], j["wrist_pitch"], 400.0, table_xy=(0.23, 0.0)
         )
         self.assertIsNotNone(clamped_pt)
         self.assertAlmostEqual(math.hypot(clamped_pt[0], clamped_pt[1]), 0.23, places=4)
+
+    def test_visual_servo_and_laser_grasp_use_detection_center_not_bbox_bottom(self) -> None:
+        slew_joints = self.fsm._solve_slew_pose(0.0)
+        self.assertIsNotNone(slew_joints)
+        telemetry = {"distance_mm": 220.0, "state": {"angles": slew_joints}}
+
+        det_tall = ObjectDetection(cx=320.0, cy=240.0, bbox=(280, 160, 360, 320), error_px=(0.0, 0.0))
+        det_short = ObjectDetection(cx=320.0, cy=240.0, bbox=(300, 220, 340, 260), error_px=(0.0, 0.0))
+        expected_xy = self.fsm._project_detection_to_table_xy(telemetry, det_tall, use_bbox_bottom=False)
+        self.assertIsNotNone(expected_xy)
+
+        self.fsm.transition(ArmState.VISUAL_SERVO)
+        self.fsm.step(telemetry, None, det_tall)
+        self.assertIsNotNone(self.fsm._last_table_xy)
+        self.assertAlmostEqual(self.fsm._last_table_xy[0], expected_xy[0], places=6)
+        self.assertAlmostEqual(self.fsm._last_table_xy[1], expected_xy[1], places=6)
+
+        self.fsm.transition(ArmState.VISUAL_SERVO)
+        self.fsm.step(telemetry, None, det_short)
+        self.assertAlmostEqual(self.fsm._last_table_xy[0], expected_xy[0], places=6)
+
+        # In LASER_GRASP, target_xyz must also ignore bbox[3] when cx/cy are identical
+        self.fsm.transition(ArmState.LASER_GRASP)
+        self.fsm.step(telemetry, None, det_tall)
+        target_tall = self.fsm._grasp_target_xyz
+        self.fsm.transition(ArmState.LASER_GRASP)
+        self.fsm.step(telemetry, None, det_short)
+        target_short = self.fsm._grasp_target_xyz
+        self.assertEqual(target_tall, target_short)
+
+    def test_laser_grasp_far_target_unreachable_at_start_z_but_reachable_on_table(self) -> None:
+        ik = self.kin.inverse_kinematics(0.24, 0.0, 0.16, pitch_deg=-60.0)
+        joints = ik.to_dict()
+        fx, fy, fz = self.kin.forward_kinematics(
+            joints["base"], joints["shoulder"], joints["elbow"], joints["wrist_pitch"]
+        )
+        dist_mm = 390.0
+        expected_target = self.fsm._compute_grasp_target_xyz(
+            joints["base"], joints["shoulder"], joints["elbow"], joints["wrist_pitch"], dist_mm
+        )
+        self.assertIsNotNone(expected_target)
+        # Must be unreachable at starting fz=0.16m, but reachable at table target_xyz[2]=0.02m (with -30deg)
+        self.assertIsNone(self.fsm._solve_grasp_ik(expected_target[0], expected_target[1], fz, -60.0))
+        self.assertIsNotNone(
+            self.fsm._solve_grasp_ik(expected_target[0], expected_target[1], expected_target[2], -60.0)
+        )
+
+        self.fsm.transition(ArmState.LASER_GRASP)
+        telemetry = {"distance_mm": dist_mm, "state": {"angles": joints}}
+        with self.assertLogs("host_brain.fsm", level="INFO") as cm:
+            self.fsm.step(telemetry, None, None)
+
+        self.assertIsNotNone(self.fsm._grasp_target_xyz)
+        self.assertAlmostEqual(self.fsm._grasp_target_xyz[0], expected_target[0], places=4)
+        self.assertAlmostEqual(self.fsm._grasp_target_xyz[2], expected_target[2], places=4)
+        self.assertTrue(
+            any("LASER_GRASP start:" in msg and "fallback=False" in msg and "distance_mm=390.0" in msg for msg in cm.output)
+        )
+
+        # Diagonal descent reaches target XY on the table without falling back to vertical drop at fx
+        for _ in range(40):
+            self.fsm._last_grasp_tick -= 0.1
+            self.fsm.step({"distance_mm": dist_mm, "state": {"angles": self.fsm._current_joints}}, None, None)
+            if self.fsm._grasp_step == 1:
+                break
+        self.assertEqual(self.fsm._grasp_step, 1)
+        self.assertLessEqual(abs(self.fsm._grasp_xyz[0] - expected_target[0]), 0.01)
+        self.assertGreater(self.fsm._grasp_xyz[0], fx + 0.15)
 
     def test_visual_servo_p_control_pause_step_clamp_and_wrist_limit_reset(self) -> None:
         self.fsm.transition(ArmState.VISUAL_SERVO)

@@ -73,6 +73,8 @@ class ManipulatorFSM:
         self._last_person_seen_at: Optional[float] = None
         self._last_detection_at: float = time.monotonic()
         self._grasp_xyz: Optional[list[float]] = None
+        self._grasp_start_xyz: Optional[Tuple[float, float, float]] = None
+        self._grasp_target_xyz: Optional[Tuple[float, float, float]] = None
         self._grasp_target_z: float = 0.02
         self._grasp_pitch_deg: float = -75.0
         self._last_grasp_tick: float = time.monotonic()
@@ -134,6 +136,8 @@ class ManipulatorFSM:
             self._visual_servo_retreated = False
         elif new_state == ArmState.LASER_GRASP:
             self._grasp_xyz = None
+            self._grasp_start_xyz = None
+            self._grasp_target_xyz = None
             self._grasp_target_z = 0.02
             self._last_grasp_tick = now
             self._grasp_lift_at = now
@@ -304,7 +308,7 @@ class ManipulatorFSM:
         if table_xy is not None:
             r_table = math.hypot(table_xy[0], table_xy[1])
             r_laser = math.hypot(ox, oy)
-            if r_laser > r_table and r_laser > 1e-6:
+            if r_laser > r_table + 0.06 and r_laser > 1e-6:
                 scale = r_table / r_laser
                 ox *= scale
                 oy *= scale
@@ -320,7 +324,7 @@ class ManipulatorFSM:
     ) -> Optional[KinematicsResult]:
         """Solve gripper-tip IK trying preferred_pitch_deg first, then fallback pitches."""
         pitches = [preferred_pitch_deg]
-        for p in (-75.0, -60.0, -85.0, -45.0):
+        for p in (-75.0, -60.0, -85.0, -45.0, -30.0):
             if abs(p - preferred_pitch_deg) > 1e-3:
                 pitches.append(p)
         for pitch_deg in pitches:
@@ -613,7 +617,7 @@ class ManipulatorFSM:
             if detection is not None:
                 self._last_detection_at = now
                 self._visual_servo_retreated = False
-                proj_xy = self._project_detection_to_table_xy(telemetry, detection, use_bbox_bottom=True)
+                proj_xy = self._project_detection_to_table_xy(telemetry, detection, use_bbox_bottom=False)
                 if proj_xy is not None:
                     self._last_table_xy = proj_xy
                 ex, ey = detection.error_px
@@ -632,7 +636,7 @@ class ManipulatorFSM:
                 positioned_via_ik = False
                 if not self._visual_servo_positioned:
                     table_xy = self._project_detection_to_table_xy(
-                        telemetry, detection, use_bbox_bottom=True
+                        telemetry, detection, use_bbox_bottom=False
                     )
                     if table_xy is not None:
                         tx, ty = table_xy
@@ -818,7 +822,7 @@ class ManipulatorFSM:
                     self._grasp_target_z = 0.02
 
                     table_xy = (
-                        self._project_detection_to_table_xy(telemetry, detection, use_bbox_bottom=True)
+                        self._project_detection_to_table_xy(telemetry, detection, use_bbox_bottom=False)
                         if detection is not None
                         else self._last_table_xy
                     )
@@ -827,12 +831,36 @@ class ManipulatorFSM:
                     )
                     if (
                         target_xyz is not None
-                        and self._solve_grasp_ik(target_xyz[0], target_xyz[1], fz, self._grasp_pitch_deg) is not None
+                        and self._solve_grasp_ik(
+                            target_xyz[0], target_xyz[1], target_xyz[2], self._grasp_pitch_deg
+                        )
+                        is not None
                     ):
-                        self._grasp_xyz = [target_xyz[0], target_xyz[1], fz]
+                        fallback = False
+                        self._grasp_start_xyz = (fx, fy, fz)
+                        self._grasp_target_xyz = (target_xyz[0], target_xyz[1], target_xyz[2])
+                        self._grasp_xyz = [fx, fy, fz]
                         self._grasp_target_z = target_xyz[2]
                     else:
+                        fallback = True
+                        self._grasp_start_xyz = (fx, fy, fz)
+                        self._grasp_target_xyz = (fx, fy, self._grasp_target_z)
                         self._grasp_xyz = [fx, fy, fz]
+                    logger.info(
+                        "LASER_GRASP start: tip=(%.3f, %.3f, %.3f), table_xy=%s, distance_mm=%.1f, "
+                        "target_xyz=%s, fallback=%s",
+                        fx,
+                        fy,
+                        fz,
+                        f"({table_xy[0]:.3f}, {table_xy[1]:.3f})" if table_xy is not None else "None",
+                        distance_mm,
+                        (
+                            f"({target_xyz[0]:.3f}, {target_xyz[1]:.3f}, {target_xyz[2]:.3f})"
+                            if target_xyz is not None
+                            else "None"
+                        ),
+                        fallback,
+                    )
                     self._last_grasp_tick = now
                 else:
                     has_angles = isinstance(telemetry.get("state", {}).get("angles"), dict)
@@ -859,10 +887,21 @@ class ManipulatorFSM:
 
                 dt = min(0.2, max(0.0, now - self._last_grasp_tick))
                 self._last_grasp_tick = now
-                self._grasp_xyz[2] = max(
+                new_z = max(
                     self._grasp_target_z,
                     self._grasp_xyz[2] - self._grasp_descent_speed_m_s * dt,
                 )
+                self._grasp_xyz[2] = new_z
+                if self._grasp_start_xyz is not None and self._grasp_target_xyz is not None:
+                    sx, sy, sz = self._grasp_start_xyz
+                    tx, ty, tz = self._grasp_target_xyz
+                    dz_total = sz - tz
+                    if dz_total > 1e-6:
+                        progress = max(0.0, min(1.0, (sz - new_z) / dz_total))
+                    else:
+                        progress = 1.0
+                    self._grasp_xyz[0] = sx + (tx - sx) * progress
+                    self._grasp_xyz[1] = sy + (ty - sy) * progress
                 ik = self._solve_grasp_ik(
                     self._grasp_xyz[0],
                     self._grasp_xyz[1],
