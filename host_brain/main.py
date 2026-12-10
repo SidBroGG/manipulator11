@@ -70,6 +70,7 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
             detection = None
             person_detection = None
             hand_detected = False
+            raw_detection_count: Optional[int] = None
             if frame is not None:
                 if fsm.state == ArmState.LOOKOUT:
                     angles = telemetry.get("state", {}).get("angles", {})
@@ -97,6 +98,7 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                     lookout_frame_idx += 1
                 elif fsm.state == ArmState.SLEW_SEARCH:
                     candidates = vision.detect_target_objects(frame)
+                    raw_detection_count = len(candidates)
                     detection = fsm.select_best_detection(telemetry, candidates)
                 elif fsm.state == ArmState.VISUAL_SERVO:
                     candidates = vision.detect_target_objects(frame)
@@ -142,6 +144,7 @@ def run_host(config_path: str, mock: bool = False, no_gui: bool = False) -> None
                 detection,
                 hand_detected=hand_detected,
                 person_detection=person_detection,
+                raw_detection_count=raw_detection_count,
             )
             if fsm.state != ArmState.VISUAL_SERVO:
                 last_servo_bbox = None

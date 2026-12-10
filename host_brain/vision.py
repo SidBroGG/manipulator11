@@ -455,11 +455,14 @@ class VisionPipeline:
 
         person_boxes: list[Tuple[int, int, int, int]] = []
         if self._yolo is not None:
+            predict_classes = self._yolo_classes
+            if predict_classes is not None and 0 not in predict_classes:
+                predict_classes = [0, *predict_classes]
             results = self._yolo.predict(
                 bgr_frame,
                 verbose=False,
                 conf=self._yolo_conf,
-                classes=self._yolo_classes,
+                classes=predict_classes,
             )
             if results and results[0].boxes is not None and len(results[0].boxes) > 0:
                 names = getattr(results[0], "names", None) or getattr(self._yolo, "names", None)
@@ -478,29 +481,55 @@ class VisionPipeline:
                             label="yolo_obj",
                         )
                     )
+            if detections:
+                return detections
+
+        if cv2 is None or bgr_frame is None or bgr_frame.size == 0:
             return detections
 
-        if cv2 is None:
-            return detections
-        # OpenCV fallback: detect saturated/colored contours sorted by area descending
-        hsv = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, np.array([0, 70, 50]), np.array([180, 255, 255]))
+        # OpenCV CIE Lab contrast fallback: Euclidean distance from median border color
+        h, w = bgr_frame.shape[:2]
+        lab = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2LAB)
+        border = max(4, min(h, w) // 20)
+        jaw_mask_y = int(h * 0.90)
+        border_samples = np.concatenate(
+            [
+                lab[:border, :, :].reshape(-1, 3),
+                lab[:jaw_mask_y, :border, :].reshape(-1, 3),
+                lab[:jaw_mask_y, -border:, :].reshape(-1, 3),
+            ],
+            axis=0,
+        )
+        median_lab = np.median(border_samples, axis=0).astype(np.float32)
+        dist = np.linalg.norm(lab.astype(np.float32) - median_lab, axis=2)
+        mask = (dist > 28.0).astype(np.uint8) * 255
+        # Mask out narrow bottom strip where gripper jaws may enter the frame
+        mask[jaw_mask_y:, :] = 0
+
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         if not contours:
             return detections
 
+        max_area = 0.35 * float(h * w)
         for contour in sorted(contours, key=cv2.contourArea, reverse=True):
-            if cv2.contourArea(contour) < 250:
+            area = cv2.contourArea(contour)
+            if area < 200.0:
                 break
-            x, y, w, h = cv2.boundingRect(contour)
-            cx, cy = x + w / 2.0, y + h / 2.0
+            if area > max_area:
+                continue
+            x, y, bw, bh = cv2.boundingRect(contour)
+            cx, cy = x + bw / 2.0, y + bh / 2.0
             if any(px1 <= cx <= px2 and py1 <= cy <= py2 for px1, py1, px2, py2 in person_boxes):
                 continue
             detections.append(
                 ObjectDetection(
                     cx=cx,
                     cy=cy,
-                    bbox=(x, y, x + w, y + h),
+                    bbox=(x, y, x + bw, y + bh),
                     error_px=(cx - target_x, cy - target_y),
                     label="cv_obj",
                 )

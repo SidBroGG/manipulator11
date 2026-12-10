@@ -80,6 +80,8 @@ class ManipulatorFSM:
         self._last_grasp_tick: float = time.monotonic()
         self._grasp_lift_at: float = time.monotonic()
         self._grasp_close_reached_at: Optional[float] = None
+        self._grasp_timeout_s: float = 6.0
+        self._grasp_aborting: bool = False
         self._grasp_descent_speed_m_s = float(config.get("safety", {}).get("grasp_descent_speed_m_s", 0.04))
         self._deliver_step: int = 0
         self._deliver_open_at: float = 0.0
@@ -117,6 +119,8 @@ class ManipulatorFSM:
             self._last_person_seen_at = None
             self._lookout_pitch_deg = self._lookout_default_pitch
             self._last_table_xy = None
+            cur_base = float(self._current_joints.get("base", self.poses["LOOKOUT"].get("base", 0.0)))
+            self._scan_base_deg = max(self._scan_min_deg, min(self._scan_max_deg, cur_base))
         elif new_state == ArmState.SLEW_SEARCH:
             self._last_slew_tick = now
             self._slew_base_offset_deg = 0.0
@@ -142,6 +146,8 @@ class ManipulatorFSM:
             self._last_grasp_tick = now
             self._grasp_lift_at = now
             self._grasp_close_reached_at = None
+            self._grasp_timeout_s = 6.0
+            self._grasp_aborting = False
         elif new_state == ArmState.DELIVER:
             self._deliver_step = 0
             self._deliver_open_at = now
@@ -415,6 +421,7 @@ class ManipulatorFSM:
         detection: Optional[ObjectDetection],
         hand_detected: bool = False,
         person_detection: Optional[ObjectDetection] = None,
+        raw_detection_count: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Compute next command dict for RPi based on current state, telemetry, and vision."""
         raw_dist = telemetry.get("distance_mm")
@@ -587,9 +594,14 @@ class ManipulatorFSM:
                     if reachable_detection is not None
                     else ("waiting_arrival" if not self._slew_arrived else "none")
                 )
+                raw_count = (
+                    raw_detection_count
+                    if raw_detection_count is not None
+                    else (1 if detection is not None else 0)
+                )
                 logger.info(
                     "SLEW_SEARCH tick: arrived=%s offset=%.1f/%.1fdeg dir=%.0f joints=(base=%.1f, sh=%.1f, el=%.1f, wp=%.1f) "
-                    "det=%s elapsed=%.2fs",
+                    "raw_det=%d det=%s elapsed=%.2fs",
                     self._slew_arrived,
                     self._slew_base_offset_deg,
                     self._slew_sector_deg,
@@ -598,6 +610,7 @@ class ManipulatorFSM:
                     self._current_joints["shoulder"],
                     self._current_joints["elbow"],
                     self._current_joints["wrist_pitch"],
+                    raw_count,
                     det_str,
                     elapsed,
                 )
@@ -799,17 +812,6 @@ class ManipulatorFSM:
                     self.deliver_palm_xyz = None
                     self.transition(ArmState.LOOKOUT)
                     return {"cmd": "move_pose", "pose": "LOOKOUT"}
-                if (now - self._state_entered_at) > 3.0:
-                    logger.warning(
-                        "LASER_GRASP timed out (distance=%.1f mm > %.1f mm); returning to LOOKOUT.",
-                        distance_mm,
-                        self.grasp_dist_mm,
-                    )
-                    self.target_table_xyz = None
-                    self.target_ray_dir = None
-                    self.deliver_palm_xyz = None
-                    self.transition(ArmState.LOOKOUT)
-                    return {"cmd": "move_pose", "pose": "LOOKOUT"}
 
                 if self._grasp_xyz is None:
                     angles = telemetry.get("state", {}).get("angles", {})
@@ -846,6 +848,10 @@ class ManipulatorFSM:
                         self._grasp_start_xyz = (fx, fy, fz)
                         self._grasp_target_xyz = (fx, fy, self._grasp_target_z)
                         self._grasp_xyz = [fx, fy, fz]
+                    self._grasp_timeout_s = max(
+                        4.5,
+                        max(0.0, fz - self._grasp_target_z) / max(0.01, self._grasp_descent_speed_m_s) + 3.0,
+                    )
                     logger.info(
                         "LASER_GRASP start: tip=(%.3f, %.3f, %.3f), table_xy=%s, distance_mm=%.1f, "
                         "target_xyz=%s, fallback=%s",
@@ -883,6 +889,20 @@ class ManipulatorFSM:
                         self._grasp_step = 1
                         self._state_entered_at = now
                         self._grasp_close_reached_at = None
+                        return {"cmd": "set_joints", "joints": dict(self._current_joints)}
+                    if (now - self._state_entered_at) > self._grasp_timeout_s:
+                        logger.warning(
+                            "LASER_GRASP timed out (distance_mm=%.1f, grasp_dist_mm=%.1f, "
+                            "z=%.3fm, target_z=%.3fm, angles_ok=%s); lifting shoulder before LOOKOUT.",
+                            distance_mm,
+                            self.grasp_dist_mm,
+                            self._grasp_xyz[2],
+                            self._grasp_target_z,
+                            angles_ok,
+                        )
+                        self._grasp_aborting = True
+                        self._grasp_step = 2
+                        self._grasp_lift_at = now
                         return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
                 dt = min(0.2, max(0.0, now - self._last_grasp_tick))
@@ -936,7 +956,13 @@ class ManipulatorFSM:
             else:
                 self._current_joints["shoulder"] = float(self.poses["LOOKOUT"]["shoulder"])
                 if self._angles_reached(telemetry, self._current_joints, ("shoulder",), tol_deg=3.0) or (now - self._grasp_lift_at) > 2.0:
-                    self.transition(ArmState.DELIVER)
+                    if self._grasp_aborting:
+                        self.target_table_xyz = None
+                        self.target_ray_dir = None
+                        self.deliver_palm_xyz = None
+                        self.transition(ArmState.LOOKOUT)
+                    else:
+                        self.transition(ArmState.DELIVER)
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}
 
         if self.state == ArmState.DELIVER:
@@ -944,7 +970,14 @@ class ManipulatorFSM:
             try:
                 ik = self.kin.inverse_kinematics(px, py, pz, pitch_deg=-45.0)
                 joints = ik.to_dict()
-            except ValueError:
+            except ValueError as exc:
+                logger.warning(
+                    "DELIVER IK failed for deliver_palm_xyz=(%.3f, %.3f, %.3f): %s; falling back to LOOKOUT.",
+                    px,
+                    py,
+                    pz,
+                    exc,
+                )
                 joints = dict(self.poses["LOOKOUT"])
 
             now = time.monotonic()
