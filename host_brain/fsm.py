@@ -8,7 +8,7 @@ import time
 from enum import Enum, auto
 from typing import Any, Dict, Optional, Tuple
 
-from host_brain.kinematics import ManipulatorKinematics
+from host_brain.kinematics import KinematicsResult, ManipulatorKinematics
 from host_brain.vision import ObjectDetection, PointingGestureResult
 
 logger = logging.getLogger(__name__)
@@ -73,6 +73,7 @@ class ManipulatorFSM:
         self._last_person_seen_at: Optional[float] = None
         self._last_detection_at: float = time.monotonic()
         self._grasp_xyz: Optional[list[float]] = None
+        self._grasp_target_z: float = 0.02
         self._grasp_pitch_deg: float = -75.0
         self._last_grasp_tick: float = time.monotonic()
         self._grasp_lift_at: float = time.monotonic()
@@ -122,6 +123,7 @@ class ManipulatorFSM:
             self._visual_servo_positioned = False
         elif new_state == ArmState.LASER_GRASP:
             self._grasp_xyz = None
+            self._grasp_target_z = 0.02
             self._last_grasp_tick = now
             self._grasp_lift_at = now
         elif new_state == ArmState.DELIVER:
@@ -224,6 +226,57 @@ class ManipulatorFSM:
         if t < 0.02 or t > 5.0:
             return None
         return (cam_origin[0] + t * dx, cam_origin[1] + t * dy)
+
+    def _compute_grasp_target_xyz(
+        self,
+        base_deg: float,
+        shoulder_deg: float,
+        elbow_deg: float,
+        wrist_pitch_deg: float,
+        distance_mm: Optional[float],
+    ) -> Optional[Tuple[float, float, float]]:
+        """Compute object 3D world (x, y, z) from camera pose and laser rangefinder distance."""
+        cx, cy, cz = self.kin.camera_forward_kinematics(
+            base_deg, shoulder_deg, elbow_deg, wrist_pitch_deg
+        )
+        cam_pitch_deg = self.kin.camera_pitch(shoulder_deg, elbow_deg, wrist_pitch_deg)
+        b_rad = math.radians(base_deg)
+        p_rad = math.radians(cam_pitch_deg)
+        dx = math.cos(p_rad) * math.cos(b_rad)
+        dy = math.cos(p_rad) * math.sin(b_rad)
+        dz = math.sin(p_rad)
+
+        if distance_mm is not None and 20.0 <= distance_mm <= 1500.0:
+            d_m = distance_mm / 1000.0
+            ox = cx + d_m * dx
+            oy = cy + d_m * dy
+            oz = max(0.02, min(0.12, cz + d_m * dz))
+            return (ox, oy, oz)
+
+        if dz < -1e-4 and cz > 0.0:
+            t = -cz / dz
+            if 0.02 <= t <= 2.0:
+                return (cx + t * dx, cy + t * dy, 0.02)
+        return None
+
+    def _solve_grasp_ik(
+        self,
+        x: float,
+        y: float,
+        z: float,
+        preferred_pitch_deg: float,
+    ) -> Optional[KinematicsResult]:
+        """Solve gripper-tip IK trying preferred_pitch_deg first, then fallback pitches."""
+        pitches = [preferred_pitch_deg]
+        for p in (-75.0, -60.0, -85.0, -45.0):
+            if abs(p - preferred_pitch_deg) > 1e-3:
+                pitches.append(p)
+        for pitch_deg in pitches:
+            try:
+                return self.kin.inverse_kinematics(x, y, z, pitch_deg=pitch_deg)
+            except ValueError:
+                continue
+        return None
 
     def _grasp_ik_for_xy(self, x: float, y: float) -> Optional[Dict[str, float]]:
         """Return IK solution if (x, y) is reachable for grasping at z = 0.04..0.08 m."""
@@ -590,10 +643,7 @@ class ManipulatorFSM:
                     self.deliver_palm_xyz = None
                     self.transition(ArmState.LOOKOUT)
                     return {"cmd": "move_pose", "pose": "LOOKOUT"}
-                if distance_mm <= self.grasp_dist_mm:
-                    self._grasp_step = 1
-                    self._state_entered_at = now
-                elif (now - self._state_entered_at) > 3.0:
+                if (now - self._state_entered_at) > 3.0:
                     logger.warning(
                         "LASER_GRASP timed out (distance=%.1f mm > %.1f mm); returning to LOOKOUT.",
                         distance_mm,
@@ -604,33 +654,67 @@ class ManipulatorFSM:
                     self.deliver_palm_xyz = None
                     self.transition(ArmState.LOOKOUT)
                     return {"cmd": "move_pose", "pose": "LOOKOUT"}
-                else:
-                    if self._grasp_xyz is None:
-                        angles = telemetry.get("state", {}).get("angles", {})
-                        b = float(angles.get("base", self._current_joints.get("base", 0.0)))
-                        s = float(angles.get("shoulder", self._current_joints.get("shoulder", 45.0)))
-                        e = float(angles.get("elbow", self._current_joints.get("elbow", 45.0)))
-                        w = float(angles.get("wrist_pitch", self._current_joints.get("wrist_pitch", 45.0)))
-                        fx, fy, fz = self.kin.forward_kinematics(b, s, e, w)
-                        self._grasp_xyz = [fx, fy, fz]
-                        self._grasp_pitch_deg = 90.0 - s - e - w
-                        self._last_grasp_tick = now
 
-                    dt = min(0.2, max(0.0, now - self._last_grasp_tick))
+                if self._grasp_xyz is None:
+                    angles = telemetry.get("state", {}).get("angles", {})
+                    b = float(angles.get("base", self._current_joints.get("base", 0.0)))
+                    s = float(angles.get("shoulder", self._current_joints.get("shoulder", 45.0)))
+                    e = float(angles.get("elbow", self._current_joints.get("elbow", 45.0)))
+                    w = float(angles.get("wrist_pitch", self._current_joints.get("wrist_pitch", 45.0)))
+                    fx, fy, fz = self.kin.forward_kinematics(b, s, e, w)
+                    self._grasp_pitch_deg = 90.0 - s - e - w
+                    self._grasp_target_z = 0.02
+
+                    target_xyz = self._compute_grasp_target_xyz(b, s, e, w, distance_mm)
+                    if (
+                        target_xyz is not None
+                        and self._solve_grasp_ik(target_xyz[0], target_xyz[1], fz, self._grasp_pitch_deg) is not None
+                    ):
+                        self._grasp_xyz = [target_xyz[0], target_xyz[1], fz]
+                        self._grasp_target_z = target_xyz[2]
+                    else:
+                        self._grasp_xyz = [fx, fy, fz]
                     self._last_grasp_tick = now
-                    self._grasp_xyz[2] = max(0.02, self._grasp_xyz[2] - self._grasp_descent_speed_m_s * dt)
-                    try:
-                        ik = self.kin.inverse_kinematics(
-                            self._grasp_xyz[0],
-                            self._grasp_xyz[1],
-                            self._grasp_xyz[2],
-                            pitch_deg=self._grasp_pitch_deg,
+                else:
+                    has_angles = isinstance(telemetry.get("state", {}).get("angles"), dict)
+                    angles_ok = (
+                        self._angles_reached(
+                            telemetry,
+                            self._current_joints,
+                            ("base", "shoulder", "elbow", "wrist_pitch"),
+                            tol_deg=4.0,
                         )
-                        gripper_val = float(self._current_joints.get("gripper", self.poses["LOOKOUT"]["gripper"]))
-                        self._current_joints = ik.to_dict()
-                        self._current_joints["gripper"] = gripper_val
-                    except ValueError as exc:
-                        logger.debug("LASER_GRASP IK descent clamped: %s", exc)
+                        if has_angles
+                        else True
+                    )
+                    close_by_laser = distance_mm <= min(self.grasp_dist_mm, 80.0) or (
+                        distance_mm <= self.grasp_dist_mm
+                        and self._grasp_xyz[2] <= self._grasp_target_z + 0.015
+                    )
+                    at_target_z = self._grasp_xyz[2] <= self._grasp_target_z + 0.005
+                    if angles_ok and (close_by_laser or at_target_z):
+                        self._grasp_step = 1
+                        self._state_entered_at = now
+                        return {"cmd": "set_joints", "joints": dict(self._current_joints)}
+
+                dt = min(0.2, max(0.0, now - self._last_grasp_tick))
+                self._last_grasp_tick = now
+                self._grasp_xyz[2] = max(
+                    self._grasp_target_z,
+                    self._grasp_xyz[2] - self._grasp_descent_speed_m_s * dt,
+                )
+                ik = self._solve_grasp_ik(
+                    self._grasp_xyz[0],
+                    self._grasp_xyz[1],
+                    self._grasp_xyz[2],
+                    self._grasp_pitch_deg,
+                )
+                if ik is not None:
+                    gripper_val = float(self._current_joints.get("gripper", self.poses["LOOKOUT"]["gripper"]))
+                    self._current_joints = ik.to_dict()
+                    self._current_joints["gripper"] = gripper_val
+                else:
+                    logger.debug("LASER_GRASP IK descent clamped at (%.3f, %.3f, %.3f)", *self._grasp_xyz)
                 return {"cmd": "set_joints", "joints": dict(self._current_joints)}
             elif self._grasp_step == 1:
                 self._current_joints["gripper"] = self._gripper_close_deg

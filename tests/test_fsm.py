@@ -147,6 +147,36 @@ class TestFSMAndVision(unittest.TestCase):
         expected_drop = self.fsm._grasp_descent_speed_m_s * 0.1
         self.assertAlmostEqual(z0 - z1, expected_drop, places=3)
 
+    def test_laser_grasp_aligns_gripper_tip_with_camera_target_and_descends(self) -> None:
+        # Place camera at r_cam=0.22, z_cam=0.22, cam_pitch=-75deg looking at table object
+        ik_cam = self.kin.inverse_kinematics_camera(0.22, 0.0, 0.22, cam_pitch_deg=-75.0)
+        cam_joints = ik_cam.to_dict()
+        fx_tip, _, fz_tip = self.kin.forward_kinematics(
+            cam_joints["base"], cam_joints["shoulder"], cam_joints["elbow"], cam_joints["wrist_pitch"]
+        )
+        # Distance from camera (z=0.22) along -75deg to table (z=0.0) is ~0.228m (228mm)
+        dist_mm = 228.0
+        self.fsm.transition(ArmState.LASER_GRASP)
+        telemetry = {"distance_mm": dist_mm, "state": {"angles": cam_joints}}
+        cmd1 = self.fsm.step(telemetry, None, None)
+        self.assertEqual(self.fsm._grasp_step, 0)
+        self.assertIsNotNone(self.fsm._grasp_xyz)
+        # Target XY must be shifted further out than uncompensated gripper tip fx_tip
+        self.assertGreater(self.fsm._grasp_xyz[0], fx_tip + 0.05)
+        # Must NOT close prematurely in mid-air before descending to target Z
+        self.assertEqual(cmd1["joints"]["gripper"], float(self.cfg["poses"]["LOOKOUT"]["gripper"]))
+
+        # Simulate reaching aligned XY and descending to target Z
+        for _ in range(25):
+            self.fsm._last_grasp_tick -= 0.1
+            cmd = self.fsm.step({"distance_mm": dist_mm, "state": {"angles": self.fsm._current_joints}}, None, None)
+            if self.fsm._grasp_step == 1:
+                break
+        self.assertEqual(self.fsm._grasp_step, 1)
+        self.assertLessEqual(self.fsm._grasp_xyz[2], 0.036)
+        cmd_close = self.fsm.step({"distance_mm": dist_mm, "state": {"angles": self.fsm._current_joints}}, None, None)
+        self.assertEqual(cmd_close["joints"]["gripper"], float(self.cfg["servos"]["gripper"]["close_angle_deg"]))
+
     def test_lookout_scans_horizontally_until_hand_and_transitions_only_on_pointing_gesture(self) -> None:
         self.assertEqual(self.fsm.state, ArmState.LOOKOUT)
 
