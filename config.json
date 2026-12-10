@@ -110,7 +110,7 @@
       0,
       12
     ],
-    "grasp_distance_mm": 240.0
+    "grasp_distance_mm": 265.0
   },
   "vision": {
     "hand_landmarker_model": "models/hand_landmarker.task",
