@@ -110,16 +110,29 @@ class TestCalibrateServos(unittest.TestCase):
         self.assertTrue(all(0.0 < s <= 0.010001 for s in sleeps))
         self.assertTrue(any(s < 0.009 for s in sleeps))
 
-    def test_build_servo_targets_clamps_to_bounds(self) -> None:
-        targets = _build_servo_targets("shoulder_b", 1200)
-        self.assertEqual(targets, {"shoulder_b": 1200})
-        self.assertEqual(_build_servo_targets("shoulder_b", 300), {"shoulder_b": 500})
-        self.assertEqual(_build_servo_targets("shoulder_b", 3000), {"shoulder_b": 2500})
+    def test_build_servo_targets_clamps_to_bounds_and_syncs_opposite(self) -> None:
+        servos = self.config["servos"]
+        current_us = {"shoulder_a": 2000, "shoulder_b": 1000}
+        targets = _build_servo_targets("shoulder_a", 1800, servos, current_us, shoulder_sync=True)
+        self.assertEqual(targets, {"shoulder_a": 1800, "shoulder_b": 1200})
+
+        targets_off = _build_servo_targets("shoulder_a", 1800, servos, current_us, shoulder_sync=False)
+        self.assertEqual(targets_off, {"shoulder_a": 1800})
+
+        self.assertEqual(
+            _build_servo_targets("elbow", 300, servos, {"elbow": 1500}, shoulder_sync=True),
+            {"elbow": 500},
+        )
+        self.assertEqual(
+            _build_servo_targets("elbow", 3000, servos, {"elbow": 1500}, shoulder_sync=True),
+            {"elbow": 2500},
+        )
 
     def test_calibrate_interactive_mock_parks_smoothly_before_release(self) -> None:
-        commands = iter(["-25", "1000", "speed 200", "-50", "quit"])
+        commands = iter(["-100", "1500", "speed 200", "-50", "quit"])
         mock_pi = RecordingMockPigpio()
         park_us = park_targets_us(self.config["servos"], self.config["poses"]["PARK"])
+        gpio_a = int(self.config["servos"]["shoulder_a"]["gpio"])
         gpio_b = int(self.config["servos"]["shoulder_b"]["gpio"])
 
         with (
@@ -129,23 +142,30 @@ class TestCalibrateServos(unittest.TestCase):
         ):
             calibrate(str(CONFIG_PATH), mock=True, speed_us_s=400.0)
 
+        writes_a = mock_pi.history[gpio_a]
         writes_b = mock_pi.history[gpio_b]
         # Starts at PARK, ends with PARK followed by 0 (PWM release)
+        self.assertEqual(writes_a[0], park_us["shoulder_a"])
+        self.assertEqual(writes_a[-1], 0)
+        self.assertEqual(writes_a[-2], park_us["shoulder_a"])
         self.assertEqual(writes_b[0], park_us["shoulder_b"])
         self.assertEqual(writes_b[-1], 0)
         self.assertEqual(writes_b[-2], park_us["shoulder_b"])
         # Ensure multiple intermediate steps occurred when returning to PARK
+        self.assertGreater(len(writes_a), 20)
         self.assertGreater(len(writes_b), 20)
 
-    def test_set_min_max_updates_bounds_directly(self) -> None:
+    def test_set_min_max_updates_bounds_with_sync_and_inversion(self) -> None:
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_cfg = Path(tmpdir) / "config.json"
             tmp_cfg.write_text(json.dumps(self.config), encoding="utf-8")
 
-            # Move +100 (to 600), set_min, move +500 (to 1100), set_max, save, quit
-            commands = iter(["+100", "set_min", "+500", "set_max", "save", "quit"])
+            # shoulder_a starts at PARK (2500us, inverted=True -> angle_min=0).
+            # Move -200 (shoulder_a=2300, shoulder_b=700), set_min,
+            # move -500 (shoulder_a=1800, shoulder_b=1200), set_max, save, quit.
+            commands = iter(["-200", "set_min", "-500", "set_max", "save", "quit"])
             mock_pi = RecordingMockPigpio()
             park_us = park_targets_us(self.config["servos"], self.config["poses"]["PARK"])
 
@@ -157,8 +177,12 @@ class TestCalibrateServos(unittest.TestCase):
                 calibrate(str(tmp_cfg), mock=True, speed_us_s=400.0)
 
             saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
-            self.assertEqual(saved["servos"]["shoulder_b"]["us_min"], park_us["shoulder_b"] + 100)
-            self.assertEqual(saved["servos"]["shoulder_b"]["us_max"], park_us["shoulder_b"] + 600)
+            # shoulder_a is inverted=True -> set_min updates us_max, set_max updates us_min
+            self.assertEqual(saved["servos"]["shoulder_a"]["us_max"], park_us["shoulder_a"] - 200)
+            self.assertEqual(saved["servos"]["shoulder_a"]["us_min"], park_us["shoulder_a"] - 700)
+            # shoulder_b is inverted=False -> set_min updates us_min, set_max updates us_max
+            self.assertEqual(saved["servos"]["shoulder_b"]["us_min"], park_us["shoulder_b"] + 200)
+            self.assertEqual(saved["servos"]["shoulder_b"]["us_max"], park_us["shoulder_b"] + 700)
 
     def test_calibrate_raises_when_config_missing(self) -> None:
         import tempfile
@@ -176,8 +200,8 @@ class TestCalibrateServos(unittest.TestCase):
             tmp_cfg = Path(tmpdir) / "config.json"
             tmp_cfg.write_text(json.dumps(self.config), encoding="utf-8")
 
-            # Move shoulder_b to 1200us and set_park, then switch to elbow, move to 1600us, set_park, save, quit
-            commands = iter(["1200", "set_park", "elbow", "1600", "set_park", "save", "quit"])
+            # Move shoulder_a to 1700us and set_park, then switch to elbow, move to 1600us, set_park, save, quit
+            commands = iter(["1700", "set_park", "elbow", "1600", "set_park", "save", "quit"])
             mock_pi = RecordingMockPigpio()
 
             with (
@@ -188,7 +212,7 @@ class TestCalibrateServos(unittest.TestCase):
                 calibrate(str(tmp_cfg), mock=True, speed_us_s=400.0)
 
             saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
-            expected_shoulder = pulsewidth_to_angle(1200, self.config["servos"]["shoulder_b"])
+            expected_shoulder = pulsewidth_to_angle(1700, self.config["servos"]["shoulder_a"])
             expected_elbow = pulsewidth_to_angle(1600, self.config["servos"]["elbow"])
             self.assertEqual(saved["poses"]["PARK"]["shoulder"], expected_shoulder)
             self.assertEqual(saved["poses"]["PARK"]["elbow"], expected_elbow)
@@ -202,10 +226,11 @@ class TestCalibrateServos(unittest.TestCase):
                 angle_to_pulsewidth(expected_elbow, self.config["servos"]["elbow"]),
             )
 
-    def test_shoulder_b_holds_pwm_on_startup_and_during_motion(self) -> None:
-        commands = iter(["+100", "quit"])
+    def test_shoulder_a_and_b_hold_pwm_on_startup_and_during_motion(self) -> None:
+        commands = iter(["-100", "quit"])
         mock_pi = RecordingMockPigpio()
         park_us = park_targets_us(self.config["servos"], self.config["poses"]["PARK"])
+        gpio_a = int(self.config["servos"]["shoulder_a"]["gpio"])
         gpio_b = int(self.config["servos"]["shoulder_b"]["gpio"])
 
         with (
@@ -215,11 +240,16 @@ class TestCalibrateServos(unittest.TestCase):
         ):
             calibrate(str(CONFIG_PATH), mock=True, speed_us_s=400.0)
 
+        writes_a = mock_pi.history[gpio_a]
         writes_b = mock_pi.history[gpio_b]
-        # On startup: shoulder_b holds PARK; during +100 move it reaches park+100; ends at 0 on shutdown
+        # On startup: both shoulder_a and shoulder_b hold PARK; move -100 on a -> +100 on b; ends at 0 on shutdown
+        self.assertEqual(writes_a[0], park_us["shoulder_a"])
         self.assertEqual(writes_b[0], park_us["shoulder_b"])
+        self.assertIn(park_us["shoulder_a"] - 100, writes_a)
         self.assertIn(park_us["shoulder_b"] + 100, writes_b)
+        self.assertNotIn(0, writes_a[:-1])
         self.assertNotIn(0, writes_b[:-1])
+        self.assertEqual(writes_a[-1], 0)
         self.assertEqual(writes_b[-1], 0)
 
     def test_parse_degree_command(self) -> None:
@@ -237,17 +267,22 @@ class TestCalibrateServos(unittest.TestCase):
         self.assertIsNone(_parse_degree_command("deg nan"))
         self.assertIsNone(_parse_degree_command("infdeg"))
 
-    def test_build_degree_targets(self) -> None:
+    def test_build_degree_targets_syncs_shoulder_a_and_b(self) -> None:
         servos = self.config["servos"]
-        targets = _build_degree_targets("shoulder_b", 45.0, servos)
-        self.assertEqual(list(targets.keys()), ["shoulder_b"])
+        targets = _build_degree_targets("shoulder_a", 45.0, servos, shoulder_sync=True)
+        self.assertEqual(set(targets.keys()), {"shoulder_a", "shoulder_b"})
+        self.assertEqual(targets["shoulder_a"], angle_to_pulsewidth(45.0, servos["shoulder_a"]))
         self.assertEqual(targets["shoulder_b"], angle_to_pulsewidth(45.0, servos["shoulder_b"]))
+
+        targets_unsync = _build_degree_targets("shoulder_a", 45.0, servos, shoulder_sync=False)
+        self.assertEqual(list(targets_unsync.keys()), ["shoulder_a"])
 
     def test_calibrate_interactive_degree_commands(self) -> None:
         commands = iter(["elbow", "deg 45", "+15deg", "shoulder", "30d", "quit"])
         mock_pi = RecordingMockPigpio()
         servos = self.config["servos"]
         gpio_elbow = int(servos["elbow"]["gpio"])
+        gpio_a = int(servos["shoulder_a"]["gpio"])
         gpio_b = int(servos["shoulder_b"]["gpio"])
 
         with (
@@ -259,6 +294,7 @@ class TestCalibrateServos(unittest.TestCase):
 
         self.assertIn(angle_to_pulsewidth(45.0, servos["elbow"]), mock_pi.history[gpio_elbow])
         self.assertIn(angle_to_pulsewidth(60.0, servos["elbow"]), mock_pi.history[gpio_elbow])
+        self.assertIn(angle_to_pulsewidth(30.0, servos["shoulder_a"]), mock_pi.history[gpio_a])
         self.assertIn(angle_to_pulsewidth(30.0, servos["shoulder_b"]), mock_pi.history[gpio_b])
 
 

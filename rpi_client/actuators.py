@@ -110,7 +110,7 @@ def steps_to_angle(steps: int, stepper_cfg: Dict[str, Any]) -> float:
 
 
 class ActuatorController:
-    """Manages 5 servos (via pigpio 50Hz PWM) and NEMA 17 base stepper with safety interlocks."""
+    """Manages 6 servos (via pigpio 50Hz PWM) and NEMA 17 base stepper with safety interlocks."""
 
     SERVO_AXES = ("shoulder", "elbow", "wrist_pitch", "wrist_roll", "gripper")
 
@@ -225,8 +225,12 @@ class ActuatorController:
                 self._target_steps = angle_to_steps(float(joints["base"]), self.stepper_cfg)
             for axis in self.SERVO_AXES:
                 if axis in joints:
-                    cfg = self._servo_cfg_for_axis(axis)
-                    val = max(float(cfg["angle_min"]), min(float(cfg["angle_max"]), float(joints[axis])))
+                    if axis == "shoulder":
+                        a_min, a_max = self._shoulder_angle_limits()
+                    else:
+                        cfg = self._servo_cfg_for_axis(axis)
+                        a_min, a_max = float(cfg["angle_min"]), float(cfg["angle_max"])
+                    val = max(a_min, min(a_max, float(joints[axis])))
                     self._target_angles[axis] = val
 
     def move_to_pose(self, pose_name: str, from_host: bool = True) -> None:
@@ -406,8 +410,17 @@ class ActuatorController:
         for _ in range(steps_count):
             self.pi.gpio_trigger(self._gpio_step, 10, 1)
 
+    def _shoulder_angle_limits(self) -> tuple[float, float]:
+        """Return effective [angle_min, angle_max] intersection across configured shoulder servos."""
+        cfgs = [self.servos_cfg[name] for name in ("shoulder_a", "shoulder_b") if name in self.servos_cfg]
+        if not cfgs:
+            raise KeyError("Neither shoulder_a nor shoulder_b is configured in servos")
+        return max(float(c["angle_min"]) for c in cfgs), min(float(c["angle_max"]) for c in cfgs)
+
     def _servo_cfg_for_axis(self, axis: str) -> Dict[str, Any]:
         if axis == "shoulder":
+            if "shoulder_a" in self.servos_cfg:
+                return self.servos_cfg["shoulder_a"]
             return self.servos_cfg["shoulder_b"]
         return self.servos_cfg[axis]
 
@@ -419,8 +432,15 @@ class ActuatorController:
 
     def _apply_all_servos(self, force: bool = False) -> None:
         """Write microsecond pulsewidths to all servos with continuous active PWM hold."""
-        for axis in self.SERVO_AXES:
-            cfg = self._servo_cfg_for_axis(axis)
+        shoulder_deg = self._current_angles["shoulder"]
+        for sname in ("shoulder_a", "shoulder_b"):
+            if sname in self.servos_cfg:
+                cfg = self.servos_cfg[sname]
+                us = angle_to_pulsewidth(shoulder_deg, cfg)
+                self._set_servo_us(int(cfg["gpio"]), us, force=force)
+
+        for axis in ("elbow", "wrist_pitch", "wrist_roll", "gripper"):
+            cfg = self.servos_cfg[axis]
             us = angle_to_pulsewidth(self._current_angles[axis], cfg)
             self._set_servo_us(int(cfg["gpio"]), us, force=force)
 

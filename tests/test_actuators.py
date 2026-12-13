@@ -21,14 +21,22 @@ class TestActuators(unittest.TestCase):
             self.config = json.load(f)
 
     def test_angle_to_pulsewidth_and_shoulder_inversion(self) -> None:
+        cfg_a = self.config["servos"]["shoulder_a"]
         cfg_b = self.config["servos"]["shoulder_b"]
+        self.assertNotEqual(bool(cfg_a.get("inverted", False)), bool(cfg_b.get("inverted", False)))
+
+        self.assertTrue(cfg_a.get("inverted", False))
+        self.assertEqual(angle_to_pulsewidth(0.0, cfg_a), cfg_a["us_max"])
+        self.assertEqual(angle_to_pulsewidth(cfg_a["angle_max"], cfg_a), cfg_a["us_min"])
+
         self.assertFalse(cfg_b.get("inverted", False))
         self.assertEqual(angle_to_pulsewidth(0.0, cfg_b), cfg_b["us_min"])
         self.assertEqual(angle_to_pulsewidth(cfg_b["angle_max"], cfg_b), cfg_b["us_max"])
 
-        cfg_inv = {**cfg_b, "inverted": True}
-        self.assertEqual(angle_to_pulsewidth(0.0, cfg_inv), cfg_inv["us_max"])
-        self.assertEqual(angle_to_pulsewidth(cfg_inv["angle_max"], cfg_inv), cfg_inv["us_min"])
+        # Moving shoulder angle up moves shoulder_a and shoulder_b in opposite pulsewidth directions
+        da = angle_to_pulsewidth(45.0, cfg_a) - angle_to_pulsewidth(0.0, cfg_a)
+        db = angle_to_pulsewidth(45.0, cfg_b) - angle_to_pulsewidth(0.0, cfg_b)
+        self.assertLess(da * db, 0)
 
     def test_angle_to_steps_microstep_1_and_soft_limits(self) -> None:
         scfg = self.config["stepper"]
@@ -64,22 +72,32 @@ class TestActuators(unittest.TestCase):
             pw = mock_pi.get_servo_pulsewidth(cfg["gpio"])
             self.assertGreater(pw, 0, f"{name} PWM not active")
 
-        # Move to LOOKOUT: shoulder_b must remain active while moving and when idle at LOOKOUT
+        # Move to LOOKOUT: both shoulder_a and shoulder_b must remain active and move in opposite directions
+        gpio_a = self.config["servos"]["shoulder_a"]["gpio"]
+        gpio_b = self.config["servos"]["shoulder_b"]["gpio"]
+        park_pw_a = mock_pi.get_servo_pulsewidth(gpio_a)
+        park_pw_b = mock_pi.get_servo_pulsewidth(gpio_b)
+
         ctrl.move_to_pose("LOOKOUT", from_host=True)
         ctrl.step_tick(0.02)
-        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
+        self.assertGreater(mock_pi.get_servo_pulsewidth(gpio_a), 0)
+        self.assertGreater(mock_pi.get_servo_pulsewidth(gpio_b), 0)
 
         for _ in range(150):
             ctrl.step_tick(0.02)
 
         self.assertFalse(ctrl.is_at_pose("PARK"))
-        # Once idle at LOOKOUT, shoulder_b continues holding position with active PWM
-        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
+        lookout_pw_a = mock_pi.get_servo_pulsewidth(gpio_a)
+        lookout_pw_b = mock_pi.get_servo_pulsewidth(gpio_b)
+        self.assertGreater(lookout_pw_a, 0)
+        self.assertGreater(lookout_pw_b, 0)
+        self.assertLess((lookout_pw_a - park_pw_a) * (lookout_pw_b - park_pw_b), 0)
 
-        # Moving another joint while shoulder stays still keeps shoulder_b active
+        # Moving another joint while shoulder stays still keeps both shoulder servos active
         ctrl.set_targets({"elbow": 30.0}, from_host=True)
         ctrl.step_tick(0.02)
-        self.assertGreater(mock_pi.get_servo_pulsewidth(self.config["servos"]["shoulder_b"]["gpio"]), 0)
+        self.assertGreater(mock_pi.get_servo_pulsewidth(gpio_a), 0)
+        self.assertGreater(mock_pi.get_servo_pulsewidth(gpio_b), 0)
 
         # Safe shutdown must park first, THEN set pulsewidths to 0
         ctrl.safe_park_and_shutdown(timeout_s=5.0)
@@ -152,7 +170,7 @@ class TestActuators(unittest.TestCase):
 
     def test_startup_reads_active_pulsewidths_without_jerking_to_park(self) -> None:
         mock_pi = MockPigpio()
-        sh_cfg = self.config["servos"]["shoulder_b"]
+        sh_cfg = self.config["servos"]["shoulder_a"]
         sh_gpio = int(sh_cfg["gpio"])
         active_pw = angle_to_pulsewidth(45.0, sh_cfg)
         mock_pi.set_servo_pulsewidth(sh_gpio, active_pw)

@@ -38,6 +38,15 @@
     "accel_steps_s2": 800.0
   },
   "servos": {
+    "shoulder_a": {
+      "gpio": 26,
+      "us_min": 500,
+      "us_max": 2500,
+      "angle_min": 0.0,
+      "angle_max": 90.0,
+      "inverted": true,
+      "load_bearing": true
+    },
     "shoulder_b": {
       "gpio": 19,
       "us_min": 500,

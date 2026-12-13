@@ -197,11 +197,13 @@ class ManipulatorKinematics:
         if not (self.stepper_cfg["min_angle_deg"] <= base_deg <= self.stepper_cfg["max_angle_deg"]):
             raise ValueError(f"Base angle {base_deg:.1f} outside soft limits")
         checks = {
-            "shoulder_b": shoulder_deg,
             "elbow": elbow_deg,
             "wrist_pitch": wrist_pitch_deg,
             "wrist_roll": roll_deg,
         }
+        for sname in ("shoulder_a", "shoulder_b"):
+            if sname in self.servos_cfg:
+                checks[sname] = shoulder_deg
         for name, val in checks.items():
             cfg = self.servos_cfg[name]
             if not (cfg["angle_min"] <= val <= cfg["angle_max"]):
