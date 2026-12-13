@@ -3,7 +3,7 @@
     "H_base_m": 0.143,
     "L1_m": 0.135,
     "L2_m": 0.138,
-    "L3_m": 0.20,
+    "L3_m": 0.2,
     "camera_pitch_offset_deg": 0.0,
     "camera_offset_m": [
       -0.12,
@@ -40,8 +40,8 @@
   "servos": {
     "shoulder_a": {
       "gpio": 26,
-      "us_min": 500,
-      "us_max": 2500,
+      "us_min": 850,
+      "us_max": 1750,
       "angle_min": 0.0,
       "angle_max": 90.0,
       "inverted": true,
@@ -50,7 +50,7 @@
     "shoulder_b": {
       "gpio": 19,
       "us_min": 500,
-      "us_max": 1430,
+      "us_max": 1480,
       "angle_min": 0.0,
       "angle_max": 90.0,
       "inverted": false,
