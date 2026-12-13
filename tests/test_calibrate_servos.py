@@ -184,9 +184,9 @@ class TestCalibrateServos(unittest.TestCase):
             tmp_cfg.write_text(json.dumps(self.config), encoding="utf-8")
 
             # shoulder_a starts at PARK (2500us, inverted=True -> angle_min=0).
-            # Move -200 (shoulder_a=2300, shoulder_b=700), set_min,
-            # move -500 (shoulder_a=1800, shoulder_b=1200), set_max, save, quit.
-            commands = iter(["-200", "set_min", "-500", "set_max", "save", "quit"])
+            # Move -200 (shoulder_a=2300, shoulder_b=593), set_max (updates shoulder_a.us_max and shoulder_b.us_min),
+            # move -500 (shoulder_a=1800, shoulder_b=826), set_min (updates shoulder_a.us_min and shoulder_b.us_max), save, quit.
+            commands = iter(["-200", "set_max", "-500", "set_min", "save", "quit"])
             mock_pi = RecordingMockPigpio()
             park_us = park_targets_us(self.config["servos"], self.config["poses"]["PARK"])
 
@@ -198,12 +198,12 @@ class TestCalibrateServos(unittest.TestCase):
                 calibrate(str(tmp_cfg), mock=True, speed_us_s=400.0)
 
             saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
-            # shoulder_a is inverted=True -> set_min updates us_max, set_max updates us_min
+            # set_max updates active (shoulder_a).us_max and opposite-inverted pair (shoulder_b).us_min
+            # set_min updates active (shoulder_a).us_min and opposite-inverted pair (shoulder_b).us_max
             self.assertEqual(saved["servos"]["shoulder_a"]["us_max"], park_us["shoulder_a"] - 200)
             self.assertEqual(saved["servos"]["shoulder_a"]["us_min"], park_us["shoulder_a"] - 700)
-            # shoulder_b is inverted=False -> set_min updates us_min, set_max updates us_max
             # Proportional scaling: first move -200 -> round(500 + 200 * 930 / 2000) = 593
-            # After set_min: span_a=1800, span_b=837 -> second move -500 -> round(593 + 500 * 837 / 1800) = 826
+            # After set_max: span_a=1800, span_b=837 -> second move -500 -> round(593 + 500 * 837 / 1800) = 826
             expected_b_min = round(park_us["shoulder_b"] + 200 * (930 / 2000))
             expected_b_max = round(expected_b_min + 500 * ((1430 - expected_b_min) / 1800))
             self.assertEqual(saved["servos"]["shoulder_b"]["us_min"], expected_b_min)
@@ -359,8 +359,8 @@ class TestCalibrateServos(unittest.TestCase):
             tmp_cfg = Path(tmpdir) / "config.json"
             tmp_cfg.write_text(json.dumps(self.config), encoding="utf-8")
 
-            # Move shoulder_a to 500us (us_min) and set_min -> sets us_max = 500 == us_min
-            commands = iter(["500", "set_min", "save", "quit"])
+            # Move shoulder_a to 2500us (us_max) and set_min -> sets us_min = 2500 == us_max
+            commands = iter(["2500", "set_min", "save", "quit"])
             mock_pi = RecordingMockPigpio()
             stdout = io.StringIO()
 
@@ -372,8 +372,30 @@ class TestCalibrateServos(unittest.TestCase):
                 calibrate(str(tmp_cfg), mock=True, speed_us_s=400.0)
 
             saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
-            self.assertEqual(saved["servos"]["shoulder_a"]["us_max"], self.config["servos"]["shoulder_a"]["us_max"])
+            self.assertEqual(saved["servos"]["shoulder_a"]["us_min"], self.config["servos"]["shoulder_a"]["us_min"])
+            self.assertIn("Warning: shoulder_a.us_min (2500) >= us_max (2500)", stdout.getvalue())
             self.assertIn("Error: cannot save invalid servo bounds", stdout.getvalue())
+
+    def test_set_min_max_updates_us_min_us_max_directly_when_unsynced(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg = Path(tmpdir) / "config.json"
+            tmp_cfg.write_text(json.dumps(self.config), encoding="utf-8")
+
+            commands = iter(["sync off", "800", "set_min", "1700", "set_max", "save", "quit"])
+            mock_pi = RecordingMockPigpio()
+
+            with (
+                patch("scripts.calibrate_servos.MockPigpio", return_value=mock_pi),
+                patch("builtins.input", side_effect=lambda _prompt="": next(commands)),
+                patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                calibrate(str(tmp_cfg), mock=True, speed_us_s=400.0)
+
+            saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(saved["servos"]["shoulder_a"]["us_min"], 800)
+            self.assertEqual(saved["servos"]["shoulder_a"]["us_max"], 1700)
 
     def test_sync_on_off_and_shoulder_status_messages(self) -> None:
         commands = iter(["sync off", "shoulder_b", "shoulder", "sync on", "sync", "shoulder_a", "quit"])

@@ -336,30 +336,28 @@ def calibrate(
             elif cmd == "sync off":
                 shoulder_sync = False
                 print("Shoulder A/B inverse sync: OFF")
-            elif cmd == "set_min":
+            elif cmd in ("set_min", "set_max"):
+                active_key = "us_min" if cmd == "set_min" else "us_max"
+                cfg[active_key] = current_us[active]
+                print(f"Updated {active}.{active_key} = {cfg[active_key]}")
+                if int(cfg["us_min"]) >= int(cfg["us_max"]):
+                    print(
+                        f"Warning: {active}.us_min ({cfg['us_min']}) >= us_max ({cfg['us_max']}); "
+                        "update the other bound before saving."
+                    )
                 if shoulder_sync and active in ("shoulder_a", "shoulder_b"):
-                    for sname in ("shoulder_a", "shoulder_b"):
-                        if sname in servos:
-                            scfg = servos[sname]
-                            key = "us_max" if scfg.get("inverted", False) else "us_min"
-                            scfg[key] = current_us[sname]
-                            print(f"Updated {sname}.{key} = {scfg[key]}")
-                else:
-                    key = "us_max" if cfg.get("inverted", False) else "us_min"
-                    cfg[key] = current_us[active]
-                    print(f"Updated {active}.{key} = {cfg[key]}")
-            elif cmd == "set_max":
-                if shoulder_sync and active in ("shoulder_a", "shoulder_b"):
-                    for sname in ("shoulder_a", "shoulder_b"):
-                        if sname in servos:
-                            scfg = servos[sname]
-                            key = "us_min" if scfg.get("inverted", False) else "us_max"
-                            scfg[key] = current_us[sname]
-                            print(f"Updated {sname}.{key} = {scfg[key]}")
-                else:
-                    key = "us_min" if cfg.get("inverted", False) else "us_max"
-                    cfg[key] = current_us[active]
-                    print(f"Updated {active}.{key} = {cfg[key]}")
+                    pair = "shoulder_b" if active == "shoulder_a" else "shoulder_a"
+                    if pair in servos:
+                        pcfg = servos[pair]
+                        opposite = bool(cfg.get("inverted", False)) != bool(pcfg.get("inverted", False))
+                        pair_key = ("us_max" if active_key == "us_min" else "us_min") if opposite else active_key
+                        pcfg[pair_key] = current_us[pair]
+                        print(f"Updated {pair}.{pair_key} = {pcfg[pair_key]}")
+                        if int(pcfg["us_min"]) >= int(pcfg["us_max"]):
+                            print(
+                                f"Warning: {pair}.us_min ({pcfg['us_min']}) >= us_max ({pcfg['us_max']}); "
+                                "update the other bound before saving."
+                            )
             elif cmd == "set_park":
                 axis = "shoulder" if active.startswith("shoulder_") else active
                 park_pose[axis] = pulsewidth_to_angle(current_us[active], cfg)
