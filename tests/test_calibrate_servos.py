@@ -114,10 +114,31 @@ class TestCalibrateServos(unittest.TestCase):
         servos = self.config["servos"]
         current_us = {"shoulder_a": 2000, "shoulder_b": 1000}
         targets = _build_servo_targets("shoulder_a", 1800, servos, current_us, shoulder_sync=True)
-        self.assertEqual(targets, {"shoulder_a": 1800, "shoulder_b": 1200})
+        # Proportional scaling: -200 * (930 / 2000) * (-1) = +93
+        self.assertEqual(targets, {"shoulder_a": 1800, "shoulder_b": 1093})
 
         targets_off = _build_servo_targets("shoulder_a", 1800, servos, current_us, shoulder_sync=False)
         self.assertEqual(targets_off, {"shoulder_a": 1800})
+
+        # Same inverted flag -> positive sign
+        same_inv_servos = {
+            "shoulder_a": {"us_min": 500, "us_max": 2500, "angle_min": 0.0, "angle_max": 90.0, "inverted": False},
+            "shoulder_b": {"us_min": 500, "us_max": 1500, "angle_min": 0.0, "angle_max": 90.0, "inverted": False},
+        }
+        self.assertEqual(
+            _build_servo_targets("shoulder_a", 1800, same_inv_servos, current_us, shoulder_sync=True),
+            {"shoulder_a": 1800, "shoulder_b": 900},
+        )
+
+        # Zero-span protection (no ZeroDivisionError)
+        zero_span_servos = {
+            "shoulder_a": {"us_min": 1500, "us_max": 1500, "angle_min": 0.0, "angle_max": 0.0, "inverted": True},
+            "shoulder_b": {"us_min": 500, "us_max": 1430, "angle_min": 0.0, "angle_max": 90.0, "inverted": False},
+        }
+        self.assertEqual(
+            _build_servo_targets("shoulder_a", 1800, zero_span_servos, current_us, shoulder_sync=True),
+            {"shoulder_a": 1800, "shoulder_b": 1200},
+        )
 
         self.assertEqual(
             _build_servo_targets("elbow", 300, servos, {"elbow": 1500}, shoulder_sync=True),
@@ -181,8 +202,12 @@ class TestCalibrateServos(unittest.TestCase):
             self.assertEqual(saved["servos"]["shoulder_a"]["us_max"], park_us["shoulder_a"] - 200)
             self.assertEqual(saved["servos"]["shoulder_a"]["us_min"], park_us["shoulder_a"] - 700)
             # shoulder_b is inverted=False -> set_min updates us_min, set_max updates us_max
-            self.assertEqual(saved["servos"]["shoulder_b"]["us_min"], park_us["shoulder_b"] + 200)
-            self.assertEqual(saved["servos"]["shoulder_b"]["us_max"], park_us["shoulder_b"] + 700)
+            # Proportional scaling: first move -200 -> round(500 + 200 * 930 / 2000) = 593
+            # After set_min: span_a=1800, span_b=837 -> second move -500 -> round(593 + 500 * 837 / 1800) = 826
+            expected_b_min = round(park_us["shoulder_b"] + 200 * (930 / 2000))
+            expected_b_max = round(expected_b_min + 500 * ((1430 - expected_b_min) / 1800))
+            self.assertEqual(saved["servos"]["shoulder_b"]["us_min"], expected_b_min)
+            self.assertEqual(saved["servos"]["shoulder_b"]["us_max"], expected_b_max)
 
     def test_calibrate_raises_when_config_missing(self) -> None:
         import tempfile
@@ -246,7 +271,7 @@ class TestCalibrateServos(unittest.TestCase):
         self.assertEqual(writes_a[0], park_us["shoulder_a"])
         self.assertEqual(writes_b[0], park_us["shoulder_b"])
         self.assertIn(park_us["shoulder_a"] - 100, writes_a)
-        self.assertIn(park_us["shoulder_b"] + 100, writes_b)
+        self.assertIn(park_us["shoulder_b"] + 46, writes_b)
         self.assertNotIn(0, writes_a[:-1])
         self.assertNotIn(0, writes_b[:-1])
         self.assertEqual(writes_a[-1], 0)
@@ -296,6 +321,135 @@ class TestCalibrateServos(unittest.TestCase):
         self.assertIn(angle_to_pulsewidth(60.0, servos["elbow"]), mock_pi.history[gpio_elbow])
         self.assertIn(angle_to_pulsewidth(30.0, servos["shoulder_a"]), mock_pi.history[gpio_a])
         self.assertIn(angle_to_pulsewidth(30.0, servos["shoulder_b"]), mock_pi.history[gpio_b])
+
+    def test_min_max_mid_use_logical_degrees_with_inverted(self) -> None:
+        commands = iter(["min", "max", "mid", "quit"])
+        mock_pi = RecordingMockPigpio()
+        servos = self.config["servos"]
+        gpio_a = int(servos["shoulder_a"]["gpio"])
+        gpio_b = int(servos["shoulder_b"]["gpio"])
+
+        with (
+            patch("scripts.calibrate_servos.MockPigpio", return_value=mock_pi),
+            patch("builtins.input", side_effect=lambda _prompt="": next(commands)),
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            calibrate(str(CONFIG_PATH), mock=True, speed_us_s=400.0)
+
+        # shoulder_a is inverted=True: logical min -> us_max, logical max -> us_min
+        self.assertIn(servos["shoulder_a"]["us_max"], mock_pi.history[gpio_a])
+        self.assertIn(servos["shoulder_a"]["us_min"], mock_pi.history[gpio_a])
+        self.assertIn(servos["shoulder_b"]["us_min"], mock_pi.history[gpio_b])
+        self.assertIn(servos["shoulder_b"]["us_max"], mock_pi.history[gpio_b])
+        mid_a = angle_to_pulsewidth(
+            0.5 * (servos["shoulder_a"]["angle_min"] + servos["shoulder_a"]["angle_max"]),
+            servos["shoulder_a"],
+        )
+        mid_b = angle_to_pulsewidth(
+            0.5 * (servos["shoulder_b"]["angle_min"] + servos["shoulder_b"]["angle_max"]),
+            servos["shoulder_b"],
+        )
+        self.assertIn(mid_a, mock_pi.history[gpio_a])
+        self.assertIn(mid_b, mock_pi.history[gpio_b])
+
+    def test_save_rejects_invalid_us_min_ge_us_max(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_cfg = Path(tmpdir) / "config.json"
+            tmp_cfg.write_text(json.dumps(self.config), encoding="utf-8")
+
+            # Move shoulder_a to 500us (us_min) and set_min -> sets us_max = 500 == us_min
+            commands = iter(["500", "set_min", "save", "quit"])
+            mock_pi = RecordingMockPigpio()
+            stdout = io.StringIO()
+
+            with (
+                patch("scripts.calibrate_servos.MockPigpio", return_value=mock_pi),
+                patch("builtins.input", side_effect=lambda _prompt="": next(commands)),
+                patch("sys.stdout", stdout),
+            ):
+                calibrate(str(tmp_cfg), mock=True, speed_us_s=400.0)
+
+            saved = json.loads(tmp_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(saved["servos"]["shoulder_a"]["us_max"], self.config["servos"]["shoulder_a"]["us_max"])
+            self.assertIn("Error: cannot save invalid servo bounds", stdout.getvalue())
+
+    def test_sync_on_off_and_shoulder_status_messages(self) -> None:
+        commands = iter(["sync off", "shoulder_b", "shoulder", "sync on", "sync", "shoulder_a", "quit"])
+        mock_pi = RecordingMockPigpio()
+        stdout = io.StringIO()
+
+        with (
+            patch("scripts.calibrate_servos.MockPigpio", return_value=mock_pi),
+            patch("builtins.input", side_effect=lambda _prompt="": next(commands)),
+            patch("sys.stdout", stdout),
+        ):
+            calibrate(str(CONFIG_PATH), mock=True, speed_us_s=400.0)
+
+        out = stdout.getvalue()
+        self.assertIn("Shoulder A/B inverse sync: OFF", out)
+        self.assertIn("Selected shoulder_b; Shoulder A/B inverse sync: OFF", out)
+        self.assertIn("Selected shoulder_a; Shoulder A/B inverse sync: ON", out)
+        self.assertIn("Shoulder A/B inverse sync: ON", out)
+        self.assertIn("Selected shoulder_a; Shoulder A/B inverse sync: OFF", out)
+
+    def test_startup_preserves_active_pwm_and_parks_only_inactive_with_pigpio_error(self) -> None:
+        import types
+
+        class FakePigpioError(Exception):
+            pass
+
+        class RaisingMockPigpio(RecordingMockPigpio):
+            def get_servo_pulsewidth(self, gpio: int) -> int:
+                if gpio not in self.pulsewidths:
+                    raise FakePigpioError("GPIO not in use")
+                return super().get_servo_pulsewidth(gpio)
+
+        fake_pigpio = types.SimpleNamespace(error=FakePigpioError)
+        mock_pi = RaisingMockPigpio()
+        gpio_elbow = int(self.config["servos"]["elbow"]["gpio"])
+        gpio_a = int(self.config["servos"]["shoulder_a"]["gpio"])
+        # Pre-activate elbow at 1800us; leave others inactive
+        mock_pi.pulsewidths[gpio_elbow] = 1800
+
+        commands = iter(["quit"])
+        with (
+            patch("scripts.calibrate_servos.pigpio", fake_pigpio),
+            patch("scripts.calibrate_servos.MockPigpio", return_value=mock_pi),
+            patch("builtins.input", side_effect=lambda _prompt="": next(commands)),
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            calibrate(str(CONFIG_PATH), mock=True, speed_us_s=400.0)
+
+        # Inactive channel (shoulder_a) was parked on startup
+        park_a = park_targets_us(self.config["servos"], self.config["poses"]["PARK"])["shoulder_a"]
+        self.assertEqual(mock_pi.history[gpio_a][0], park_a)
+        # Active channel (elbow) was NOT written to PARK on startup; first write is smooth return from 1800
+        self.assertNotEqual(mock_pi.history[gpio_elbow][0], park_targets_us(self.config["servos"], self.config["poses"]["PARK"])["elbow"])
+        self.assertGreater(mock_pi.history[gpio_elbow][0], 1700)
+
+    def test_calibrate_uses_safety_control_hz(self) -> None:
+        commands = iter(["-100", "quit"])
+        mock_pi = RecordingMockPigpio()
+        captured_hz: list[float] = []
+
+        orig_smooth = smooth_move_servos
+
+        def spy_smooth(*args, **kwargs):
+            captured_hz.append(kwargs.get("control_hz", 0.0))
+            return orig_smooth(*args, **kwargs)
+
+        with (
+            patch("scripts.calibrate_servos.MockPigpio", return_value=mock_pi),
+            patch("scripts.calibrate_servos.smooth_move_servos", side_effect=spy_smooth),
+            patch("builtins.input", side_effect=lambda _prompt="": next(commands)),
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            calibrate(str(CONFIG_PATH), mock=True, speed_us_s=400.0)
+
+        self.assertTrue(captured_hz)
+        self.assertEqual(captured_hz[0], float(self.config["safety"]["control_hz"]))
 
 
 if __name__ == "__main__":

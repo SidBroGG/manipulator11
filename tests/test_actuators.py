@@ -230,6 +230,102 @@ class TestActuators(unittest.TestCase):
             self.assertTrue(ctrl.is_at_pose("PARK"))
             ctrl.safe_park_and_shutdown(timeout_s=1.0)
 
+    def test_startup_shoulder_falls_back_to_shoulder_b_when_shoulder_a_inactive(self) -> None:
+        mock_pi = MockPigpio()
+        sh_b_cfg = self.config["servos"]["shoulder_b"]
+        sh_b_gpio = int(sh_b_cfg["gpio"])
+        active_pw_b = angle_to_pulsewidth(45.0, sh_b_cfg)
+        mock_pi.set_servo_pulsewidth(sh_b_gpio, active_pw_b)
+
+        ctrl = ActuatorController(
+            self.config, mock=True, pi_factory=lambda: mock_pi, register_signals=False
+        )
+        self.assertAlmostEqual(ctrl.get_state()["angles"]["shoulder"], 45.0, places=1)
+        self.assertEqual(mock_pi.get_servo_pulsewidth(sh_b_gpio), active_pw_b)
+        ctrl.safe_park_and_shutdown(timeout_s=2.0)
+
+    def test_step_tick_defers_stepper_without_blocking_when_wave_busy(self) -> None:
+        import types
+        from unittest.mock import patch
+
+        class WaveMockPigpio(MockPigpio):
+            def __init__(self) -> None:
+                super().__init__()
+                self.busy = False
+                self.next_wid = 1
+                self.sent_waves: list[int] = []
+                self.deleted_waves: list[int] = []
+
+            def wave_add_generic(self, pulses: list) -> int:
+                return len(pulses)
+
+            def wave_create(self) -> int:
+                wid = self.next_wid
+                self.next_wid += 1
+                return wid
+
+            def wave_send_once(self, wid: int) -> int:
+                self.sent_waves.append(wid)
+                self.busy = True
+                return 0
+
+            def wave_tx_busy(self) -> int:
+                return 1 if self.busy else 0
+
+            def wave_delete(self, wid: int) -> int:
+                self.deleted_waves.append(wid)
+                return 0
+
+            def wave_tx_stop(self) -> int:
+                self.busy = False
+                return 0
+
+            def wave_clear(self) -> int:
+                return 0
+
+        fake_pigpio = types.SimpleNamespace(
+            OUTPUT=1,
+            pulse=lambda on, off, delay: (on, off, delay),
+        )
+        wave_pi = WaveMockPigpio()
+
+        with patch("rpi_client.actuators.pigpio", fake_pigpio):
+            ctrl = ActuatorController(
+                self.config, mock=False, pi_factory=lambda: wave_pi, register_signals=False
+            )
+            # Stop background thread so we control step_tick deterministically
+            ctrl._stop_event.set()
+            ctrl._thread.join(timeout=1.0)
+
+            ctrl.set_targets({"base": 45.0, "elbow": 30.0}, from_host=True)
+            # First tick(s) until a wave is emitted
+            for _ in range(10):
+                ctrl.step_tick(0.02)
+                if wave_pi.sent_waves:
+                    break
+            self.assertEqual(len(wave_pi.sent_waves), 1)
+            steps_after_first_wave = ctrl._current_steps
+            elbow_before_busy = ctrl._current_angles["elbow"]
+
+            # While wave is busy, step_tick must not sleep, must not plan/advance steps, and must still move servos
+            with patch("rpi_client.actuators.time.sleep") as mock_sleep:
+                ctrl.step_tick(0.02)
+                mock_sleep.assert_not_called()
+
+            self.assertEqual(ctrl._current_steps, steps_after_first_wave)
+            self.assertEqual(len(wave_pi.sent_waves), 1)
+            self.assertEqual(wave_pi.deleted_waves, [])
+            self.assertGreater(ctrl._current_angles["elbow"], elbow_before_busy)
+
+            # Once wave finishes, next step_tick deletes finished wave and emits the next one
+            wave_pi.busy = False
+            ctrl.step_tick(0.02)
+            self.assertEqual(wave_pi.deleted_waves, [1])
+            self.assertGreater(ctrl._current_steps, steps_after_first_wave)
+            self.assertEqual(len(wave_pi.sent_waves), 2)
+
+            ctrl.safe_park_and_shutdown(timeout_s=0.1)
+
 
 if __name__ == "__main__":
     unittest.main()

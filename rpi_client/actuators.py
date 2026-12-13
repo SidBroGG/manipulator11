@@ -166,19 +166,16 @@ class ActuatorController:
         pigpio_error = getattr(pigpio, "error", None)
         self._current_angles: Dict[str, float] = {}
         for axis in self.SERVO_AXES:
-            cfg = self._servo_cfg_for_axis(axis)
-            gpio = int(cfg["gpio"])
-            active_pw = 0
-            if hasattr(self.pi, "get_servo_pulsewidth"):
-                try:
-                    active_pw = int(self.pi.get_servo_pulsewidth(gpio))
-                except Exception as exc:
-                    if pigpio_error is not None and isinstance(exc, pigpio_error):
-                        active_pw = 0
-                    else:
-                        raise
-            if 500 <= active_pw <= 2500:
-                self._current_angles[axis] = pulsewidth_to_angle(active_pw, cfg)
+            candidate_cfgs = (
+                [self.servos_cfg[name] for name in ("shoulder_a", "shoulder_b") if name in self.servos_cfg]
+                if axis == "shoulder"
+                else [self._servo_cfg_for_axis(axis)]
+            )
+            for cfg in candidate_cfgs:
+                active_pw = self._read_active_pulsewidth(int(cfg["gpio"]), pigpio_error)
+                if 500 <= active_pw <= 2500:
+                    self._current_angles[axis] = pulsewidth_to_angle(active_pw, cfg)
+                    break
             else:
                 self._current_angles[axis] = float(park_pose[axis])
         self._target_angles: Dict[str, float] = dict(self._current_angles)
@@ -310,10 +307,10 @@ class ActuatorController:
             if changed:
                 self._apply_all_servos()
 
-            direction, steps_this_tick = self._plan_stepper_tick(dt)
+            if self._poll_wave_idle():
+                direction, steps_this_tick = self._plan_stepper_tick(dt)
 
         if steps_this_tick > 0:
-            self._wait_for_wave_idle()
             self.pi.write(self._gpio_dir, 1 if direction > 0 else 0)
             self._emit_stepper_pulses(steps_this_tick, dt)
 
@@ -367,14 +364,26 @@ class ActuatorController:
             self._step_accum = 0.0
         return (direction, steps_this_tick)
 
-    def _wait_for_wave_idle(self) -> None:
-        """Wait for any active pigpio DMA waveform to finish before switching DIR."""
+    def _read_active_pulsewidth(self, gpio: int, pigpio_error: Any) -> int:
+        """Read current pigpio servo pulsewidth, returning 0 if inactive or not in use."""
+        if not hasattr(self.pi, "get_servo_pulsewidth"):
+            return 0
+        try:
+            return int(self.pi.get_servo_pulsewidth(gpio))
+        except Exception as exc:
+            if pigpio_error is not None and isinstance(exc, pigpio_error):
+                return 0
+            raise
+
+    def _poll_wave_idle(self) -> bool:
+        """Non-blockingly check if any active pigpio DMA waveform finished and delete it."""
         if self._last_wave_id is not None and hasattr(self.pi, "wave_tx_busy"):
-            while self.pi.wave_tx_busy():
-                time.sleep(0.0005)
+            if self.pi.wave_tx_busy():
+                return False
             if hasattr(self.pi, "wave_delete"):
                 self.pi.wave_delete(self._last_wave_id)
             self._last_wave_id = None
+        return True
 
     def _emit_stepper_pulses(self, steps_count: int, dt: float) -> None:
         """Emit evenly spaced step pulses using pigpio DMA waveforms when available."""
@@ -388,11 +397,12 @@ class ActuatorController:
             and hasattr(self.pi, "wave_create")
             and hasattr(self.pi, "wave_send_once")
         ):
+            if not self._poll_wave_idle():
+                return
+
             pulse_high_us = 10
             period_us = max(pulse_high_us + 10, int(round((dt * 1_000_000.0) / steps_count)))
             pulse_low_us = period_us - pulse_high_us
-
-            self._wait_for_wave_idle()
 
             step_mask = 1 << self._gpio_step
             pulses = []
