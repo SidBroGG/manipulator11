@@ -44,7 +44,7 @@
       "us_max": 1750,
       "angle_min": 0.0,
       "angle_max": 90.0,
-      "inverted": true,
+      "inverted": false,
       "load_bearing": true
     },
     "shoulder_b": {
